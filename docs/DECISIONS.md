@@ -1,0 +1,44 @@
+# Decision log
+
+Μία εγγραφή ανά απόφαση. Οι αποφάσεις δεν σβήνονται. Αν αλλάξει κάτι, γράφεται νέα εγγραφή
+που αναφέρει την παλιά.
+
+Μορφή: `#Dn · ημερομηνία · απόφαση`, και από κάτω **Γιατί** και **Εναλλακτικές**.
+
+---
+
+### #D1 · 2026-11-12 · Η Cooja τρέχει μέσα σε Docker container
+**Γιατί:** πρόταση του διδάσκοντα· ίδιο περιβάλλον και για τα δύο μέλη· όλο το σύστημα σηκώνεται με ένα `compose up`.
+**Εναλλακτικές:** Cooja στον host με `network_mode: host` για τα containers (κρατιέται ως εφεδρεία αν το routing αποτύχει).
+
+### #D2 · 2026-11-12 · Σχέδιο διευθύνσεων: WSN `fd00::/64`, Docker `fd01::/64`, το cooja container ως router
+**Γιατί:** το Contiki-NG χρησιμοποιεί ήδη το `fd00::/64` (tunslip6). Με ξεχωριστό prefix για το Docker, το routing μένει απλό και καθαρό.
+**Εναλλακτικές:** ένα κοινό prefix με NDP proxy (πιο πολύπλοκο).
+
+### #D3 · 2026-11-12 · Ανακατεύθυνση clients με unicast GWINFO που περιέχει τη διεύθυνση του νέου broker
+**Γιατί:** το multicast SEARCHGW/ADVERTISE δεν περνά τον border router. Ο νέος broker ξέρει τις διευθύνσεις των clients από την κατάσταση που παρέλαβε.
+**Εναλλακτικές:** VIP / κινητή IPv6 διεύθυνση (εκτός scope), DNS (δεν υπάρχει στο WSN).
+
+### #D4 · 2026-11-12 · Broker σε Python 3.12/asyncio με δικό μας codec MQTT-SN
+**Γιατί:** χρειαζόμαστε πλήρη έλεγχο της κατάστασης για export/import. Οι έτοιμοι brokers (RSMB, Paho) δεν το επιτρέπουν εύκολα.
+**Εναλλακτικές:** RSMB ως επιπλέον baseline (εκτός scope για τον μήνα).
+
+### #D5 · 2026-11-12 · Κύρια μετρική latency: RTT PUBLISH→PUBACK μετρημένο στον αισθητήρα
+**Γιατί:** δεν απαιτεί συγχρονισμό ρολογιών ανάμεσα σε sim time και wall-clock.
+**Εναλλακτικές:** one-way latency με offset από `runner sync` (κρατιέται ως δευτερεύουσα).
+
+### #D6 · 2026-11-12 · Καταμερισμός
+- Άτομο **Α (WSN)**: J1 (firmware, Cooja, border router, γέφυρα δικτύου, Energest, runner)
+- Άτομο **Β (Fog)**:fj (broker, κατάσταση, migration, controller, loadgen, subscriber)
+- Κοινά: SPEC, πειράματα, ανάλυση.
+
+---
+
+## Ανοιχτά [TBD] από τη SPEC v1
+- [ ] Payload 12 bytes (§3.6) και publish interval
+- [ ] Timeout και αριθμός retransmit για QoS 1 (§3.4)
+- [ ] Παράθυρο διπλότυπων MsgId (§3.7)
+- [ ] Θύρα subscriber και τρόπος προώθησης από τον broker (§2)
+- [ ] Παράμετροι pre-copy και timeouts migration (§5.3, §5.4)
+- [ ] Μετρική φόρτου του controller: CPU ή latency (§7)
+- [ ] Διάρκεια run, χρόνος εκκίνησης φόρτου, δεύτερο sweep (§10)

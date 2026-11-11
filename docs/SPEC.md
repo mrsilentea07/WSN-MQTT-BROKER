@@ -1,0 +1,327 @@
+# SPEC v1: MQTT-SN Broker Migration σε Fog (Θέμα 2)
+
+> **Πηγή αλήθειας του project.** Ό,τι γράφεται εδώ υπερισχύει του κώδικα. Αλλαγές μόνο με
+> συμφωνία και των δύο μελών και καταγραφή στο `docs/DECISIONS.md`.
+> Όσα σημειώνονται με **[TBD]** δεν έχουν κλειδώσει ακόμα.
+
+- Έκδοση: v1 (12/11/2026)
+- Προδιαγραφή αναφοράς: MQTT-SN Protocol Specification v1.2 (OASIS/IBM)
+
+---
+
+## 1. Αρχιτεκτονική με μια ματιά
+
+```
+ Cooja (μέσα στο container "cooja")                Docker network "wsnfog" (fd01::/64)
+ ┌───────────────────────────────┐                ┌───────────┐ ┌───────────┐ ┌───────────┐
+ │ αισθητήρες (fd00::20N:N:N:N)  │                │ fog-a ::10│ │ fog-b ::11│ │ fog-c ::12│
+ │        │ RPL / 6LoWPAN        │                │ broker    │ │ broker    │ │ broker    │
+ │ border router (mote 1)        │                │ + agent   │ │ + agent   │ │ + agent   │
+ └────────┬──────────────────────┘                └─────┬─────┘ └─────┬─────┘ └─────┬─────┘
+          │ SLIP → Serial Socket :60001                 │             │             │
+     tunslip6 → tun0 (fd00::1)                    ┌─────┴─────┐ ┌─────┴─────┐ ┌─────┴─────┐
+     eth0 fd01::2 (forwarding=1) ─────────────────│controller │ │ loadgen   │ │subscriber │
+                                                  │   ::20    │ │   ::21    │ │   ::30    │
+                                                  └───────────┘ └───────────┘ └───────────┘
+```
+
+- Ο αισθητήρας είναι MQTT-SN client (C, Contiki-NG) και μιλά UDP με τον broker σε `[fd01::1X]:1884`.
+- Κάθε Fog Node τρέχει **broker** (Python) και **agent** (metrics + εντολές migration).
+- Ο **controller** διαβάζει metrics και αποφασίζει πότε και πού γίνεται migration.
+- Ο **subscriber** είναι ο «cloud» καταναλωτής: λαμβάνει όλα τα δεδομένα και τα γράφει σε log.
+
+---
+
+## 2. Σχέδιο διευθύνσεων (κλειδωμένο, δεν αλλάζει)
+
+| Στοιχείο | Διεύθυνση | Θύρες / σημειώσεις |
+|---|---|---|
+| WSN prefix | `fd00::/64` | Από tunslip6 |
+| Border router (mote 1) | `fd00::201:1:1:1` | Ο mote N έχει `fd00::20N:N:N:N` (hex) |
+| tun0 στο cooja | `fd00::1` | tunslip6 `-a 127.0.0.1 fd00::1/64` |
+| Docker network `wsnfog` | `fd01::/64` | user-defined bridge, `enable_ipv6: true` |
+| cooja (eth0) | `fd01::2` | Router προς `fd00::/64` |
+| fog-a / fog-b / fog-c | `fd01::10` / `::11` / `::12` | UDP 1884 MQTT-SN · TCP 7000 migration · TCP 8000 metrics/εντολές |
+| controller | `fd01::20` | |
+| loadgen | `fd01::21` | |
+| subscriber | `fd01::30` | UDP 1885 (προώθηση δεδομένων από brokers) **[TBD]** |
+
+Routes: κάθε container που μιλά με αισθητήρες έχει `ip -6 route add fd00::/64 via fd01::2`.
+
+GwId (MQTT-SN Gateway ID): fog-a = 1, fog-b = 2, fog-c = 3.
+
+---
+
+## 3. MQTT-SN: μηνύματα που υποστηρίζουμε
+
+### 3.1 Γενικά
+- Μεταφορά: UDP/IPv6, θύρα **1884** στον broker. Ο client χρησιμοποιεί σταθερή τοπική θύρα **1884**.
+- Όλα τα πεδία πολλών bytes είναι **big-endian** (network order).
+- Header: `Length (1B) | MsgType (1B)`. Αν `Length` = `0x01`, ακολουθούν 2 bytes μήκους
+  (3B header). Στο project **δεν** στέλνουμε μηνύματα > 255 bytes, άρα πάντα 1B Length.
+  Ο broker απορρίπτει μηνύματα με 3B header (log `event=drop reason=long_header`).
+- `Length` = συνολικό μήκος μηνύματος **μαζί** με το header.
+
+### 3.2 Τύποι μηνυμάτων (υποσύνολο)
+
+| MsgType | Όνομα | Κατεύθυνση | Στο scope |
+|---|---|---|---|
+| 0x00 | ADVERTISE | broker → client (**unicast**) | ✅ |
+| 0x01 | SEARCHGW | client → broadcast | ❌ (δεν περνά το BR, βλ. §3.5) |
+| 0x02 | GWINFO | broker → client (**unicast**) | ✅ |
+| 0x04 | CONNECT | client → broker | ✅ |
+| 0x05 | CONNACK | broker → client | ✅ |
+| 0x0A | REGISTER | client → broker | ✅ |
+| 0x0B | REGACK | broker → client | ✅ |
+| 0x0C | PUBLISH | client → broker | ✅ (QoS 0/1) |
+| 0x0D | PUBACK | broker → client | ✅ |
+| 0x16 | PINGREQ | client → broker | ✅ |
+| 0x17 | PINGRESP | broker → client | ✅ |
+| 0x18 | DISCONNECT | αμφίδρομα | ✅ (χωρίς Duration, όχι sleeping) |
+| 0x12/0x13 | SUBSCRIBE/SUBACK | | ❌ (εκτός scope) |
+| 0x0E/0x0F/0x10 | PUBCOMP/PUBREC/PUBREL | | ❌ (QoS 2 εκτός scope) |
+| 0x06–0x09, 0x1A–0x1D | WILL* | | ❌ |
+
+### 3.3 Flags (1 byte)
+
+| bit | 7 | 6–5 | 4 | 3 | 2 | 1–0 |
+|---|---|---|---|---|---|---|
+| πεδίο | DUP | QoS | Retain | Will | CleanSession | TopicIdType |
+
+- QoS: `00` = 0, `01` = 1 (μόνο αυτά).
+- TopicIdType: `00` = normal topic ID (μόνο αυτό χρησιμοποιούμε).
+- Retain = 0, Will = 0 πάντα. CleanSession = 1 στο πρώτο CONNECT.
+
+### 3.4 Μορφή ανά μήνυμα (byte-by-byte)
+
+**ADVERTISE** (5B): `05 | 00 | GwId(1) | Duration(2)`
+- Duration = δευτερόλεπτα μέχρι το επόμενο ADVERTISE. Εδώ σημαίνει «αυτός είναι πλέον ο broker σου».
+
+**GWINFO** (3 + n): `Len | 02 | GwId(1) | GwAdd(n)`
+- Επέκταση του project: ο broker στέλνει **GwAdd = 16 bytes IPv6** του νέου broker (n = 16 → Len = 19).
+  Η προδιαγραφή ορίζει GwAdd μόνο όταν το στέλνει client. Η χρήση του για ανακατεύθυνση είναι
+  δική μας σχεδιαστική επιλογή (βλ. DECISIONS #D3).
+
+**CONNECT** (6 + n): `Len | 04 | Flags(1) | ProtocolId(1)=0x01 | Duration(2) | ClientId(n)`
+- Duration = keep-alive σε δευτερόλεπτα. Default **60 s**.
+- ClientId: `n<NodeID>`, π.χ. `n2`, `n17` (1–23 bytes).
+
+**CONNACK** (3B): `03 | 05 | ReturnCode(1)`
+
+**REGISTER** (6 + n): `Len | 0A | TopicId(2) | MsgId(2) | TopicName(n)`
+- Από client: TopicId = `0x0000`.
+- TopicName: `wsn/<NodeID>/data`.
+
+**REGACK** (7B): `07 | 0B | TopicId(2) | MsgId(2) | ReturnCode(1)`
+
+**PUBLISH** (7 + n): `Len | 0C | Flags(1) | TopicId(2) | MsgId(2) | Data(n)`
+- QoS 0: MsgId = `0x0000`.
+- QoS 1: MsgId 1..65535 ανά client, κυκλικά, χωρίς το 0.
+- Retransmit (QoS 1): DUP = 1, ίδιο MsgId, timeout **[TBD: 2 s]**, έως **[TBD: 3]** προσπάθειες.
+
+**PUBACK** (7B): `07 | 0D | TopicId(2) | MsgId(2) | ReturnCode(1)`
+
+**PINGREQ** (2B): `02 | 16` (χωρίς ClientId)
+
+**PINGRESP** (2B): `02 | 17`
+
+**DISCONNECT** (2B): `02 | 18`
+
+**ReturnCode**: `0x00` Accepted · `0x01` Rejected: congestion · `0x02` Rejected: invalid topic ID · `0x03` Rejected: not supported
+
+### 3.5 Gateway discovery και ανακατεύθυνση
+- **Δεν** χρησιμοποιούμε SEARCHGW/ADVERTISE με multicast/broadcast, γιατί δεν περνούν τον border router.
+- Αρχικός broker: σταθερός στο `wsn/project-conf.h` (`MQTTSN_BROKER_ADDR = fd01::10`).
+- Κάθε client κρατά λίστα γνωστών brokers (`fd01::10`, `fd01::11`, `fd01::12`) για το B1 failover.
+- **Ανακατεύθυνση μετά από migration:** ο νέος broker στέλνει **unicast GWINFO** (με GwAdd) σε κάθε
+  migrated client. Ο client:
+  1. αλλάζει τη διεύθυνση broker,
+  2. **δεν** ξαναστέλνει CONNECT/REGISTER (η session και τα TopicId μεταφέρθηκαν),
+  3. ξαναστέλνει στον νέο broker ό,τι QoS1 PUBLISH δεν έχει πάρει PUBACK (DUP = 1).
+- Σε B1 mode (flag `MQTTSN_FULL_RECONNECT=1`): μετά από GWINFO ή keep-alive timeout κάνει
+  πλήρες CONNECT + REGISTER στον επόμενο broker της λίστας.
+
+### 3.6 Payload δεδομένων (Data του PUBLISH)
+Δυαδικό, 12 bytes, big-endian **[TBD: επιβεβαίωση]**:
+
+| offset | μέγεθος | πεδίο | σημασία |
+|---|---|---|---|
+| 0 | 2 | node_id | Cooja mote ID |
+| 2 | 4 | seq | αύξων αριθμός μετρήσεων (από 1) |
+| 6 | 4 | ts_ms | χρόνος προσομοίωσης κατά την αποστολή (ms, mod 2^32) |
+| 10 | 2 | value | ψευδο-μέτρηση (π.χ. θερμοκρασία × 100) |
+
+Default publish interval: **[TBD: 10 s]**. Default QoS: 1.
+
+### 3.7 Χρονικά όρια broker
+- Keep-alive: ο broker θεωρεί τον client νεκρό μετά από `1.5 × Duration` χωρίς κανένα μήνυμα.
+- Διπλότυπα QoS 1: ο broker κρατά ανά client το τελευταίο **[TBD: 16]** MsgId. Σε διπλότυπο
+  ξαναστέλνει PUBACK χωρίς να προωθήσει ξανά.
+
+---
+
+## 4. Μοντέλο κατάστασης του broker
+
+Η κατάσταση είναι **ανά client**, γιατί στο MQTT-SN τα TopicId είναι ανά client session.
+Το migration μεταφέρει ένα σύνολο clients (default: όλους) μαζί με όλη την κατάστασή τους.
+
+```json
+{
+  "version": 42,
+  "gw_id": 1,
+  "next_topic_id": 7,
+  "topics": { "wsn/2/data": 1, "wsn/3/data": 2 },
+  "clients": {
+    "n2": {
+      "addr": "fd00::202:2:2:2",
+      "port": 1884,
+      "keepalive": 60,
+      "last_seen_ms": 1731400000000,
+      "state": "ACTIVE",
+      "topics": { "1": "wsn/2/data" },
+      "recent_msgids": [101, 102, 103],
+      "inflight_out": [],
+      "stats": { "rx": 120, "tx": 118 }
+    }
+  },
+  "outbound_queue": [
+    { "seq": 9001, "topic": "wsn/2/data", "client": "n2", "data_hex": "0002000000650000..." }
+  ]
+}
+```
+
+- `topics`: global αντιστοίχιση όνομα → TopicId. Ίδιο όνομα δίνει ίδιο ID για όλους τους clients.
+- `state`: `ACTIVE` | `LOST` (keep-alive timeout) | `MIGRATING` | `MIGRATED`.
+- `version`: αυξάνεται με **κάθε** αλλαγή κατάστασης. Βάση για το DELTA.
+- `outbound_queue`: μηνύματα που δεν έχουν παραδοθεί ακόμα στον subscriber.
+- Σειριοποίηση: JSON (UTF-8). Το `export()` και το `import()` είναι αντίστροφα και ελέγχονται με test
+  (`import(export(s)) == s`).
+
+---
+
+## 5. Πρωτόκολλο migration (fog ↔ fog, TCP 7000)
+
+### 5.1 Πλαισίωση
+`Length (4B, big-endian) | JSON (UTF-8)`. Κάθε μήνυμα έχει τα πεδία `type`, `mig_id` (UUID) και `ts_ms`.
+
+### 5.2 Ποιος ξεκινά
+1. Ο **controller** στέλνει στον agent της πηγής: `POST http://[src]:8000/migrate`
+   με σώμα `{"mig_id", "dst": "fd01::11", "clients": ["n2", ...] | "all"}`.
+2. Η πηγή ανοίγει TCP προς `[dst]:7000` και τρέχει τη σειρά του §5.3.
+
+### 5.3 Σειρά μηνυμάτων
+
+```
+ πηγή (A)                                  προορισμός (B)
+   │── PREPARE {clients, gw_id_src} ──────────▶│  ελέγχει χωρητικότητα
+   │◀───────────── PREPARE_ACK {ok} ───────────│
+   │── SNAPSHOT {version=v0, state} ──────────▶│  import (shadow, ανενεργό)
+   │◀───────────── ACK {version=v0} ───────────│
+   │── DELTA {from=v0, to=v1, ops} ───────────▶│  pre-copy: επαναλαμβάνεται όσο
+   │◀───────────── ACK {version=v1} ───────────│  το delta > όριο και γύροι < K
+   │── FREEZE ────────────────────────────────▶│  A σταματά να επεξεργάζεται,
+   │── DELTA {from=vk, to=vf, ops} (τελικό) ──▶│  βάζει τα εισερχόμενα σε buffer
+   │◀───────────── ACK {version=vf} ───────────│
+   │── ACTIVATE ──────────────────────────────▶│  B αναλαμβάνει, στέλνει unicast
+   │◀───────────── ACTIVATE_ACK ───────────────│  GWINFO σε κάθε client
+   │   A προωθεί σε B ό,τι φτάνει ακόμα (FORWARD, έως Tfwd)
+   │── RELEASE ───────────────────────────────▶│  A σβήνει την κατάσταση των clients
+```
+
+| Μήνυμα | Πεδία |
+|---|---|
+| PREPARE | `clients`, `gw_id_src`, `est_size_bytes` |
+| PREPARE_ACK | `ok` (bool), `reason` |
+| SNAPSHOT | `version`, `state` (§4, μόνο οι επιλεγμένοι clients) |
+| DELTA | `from_version`, `to_version`, `ops`: λίστα `{op: set|del, path, value}` |
+| ACK | `version` |
+| FREEZE | — |
+| ACTIVATE | `final_version` |
+| ACTIVATE_ACK | — |
+| FORWARD | `src_addr`, `src_port`, `payload_hex` (UDP datagram που έφτασε στον A μετά το ACTIVATE) |
+| RELEASE | — |
+| ABORT | `reason`, `phase` |
+
+Παράμετροι **[TBD]**: όριο delta για FREEZE = 20 ops, μέγιστοι γύροι pre-copy K = 5, Tfwd = 2 × keepalive.
+
+### 5.4 Rollback
+- Οποιαδήποτε αποτυχία (timeout **[TBD: 3 s]** ανά απάντηση, `ok=false`, κομμένη σύνδεση) **πριν**
+  από το ACTIVATE_ACK σημαίνει: η πηγή στέλνει ABORT, κάνει unfreeze και αδειάζει το buffer.
+  Ο προορισμός πετά την shadow κατάσταση.
+- Μετά το ACTIVATE_ACK δεν γίνεται rollback. Μια αποτυχία εκεί λύνεται με νέο migration.
+
+### 5.5 Καταστάσεις
+- Πηγή: `SERVING → PREPARING → PRECOPY → FROZEN → FORWARDING → SERVING` (χωρίς τους migrated clients).
+- Προορισμός: `IDLE → SHADOW → ACTIVE`.
+- Από οποιαδήποτε κατάσταση πριν το ACTIVE, ένα ABORT επιστρέφει στην αρχική.
+
+---
+
+## 6. Agent: metrics και εντολές (HTTP, TCP 8000)
+
+| Endpoint | Μέθοδος | Απάντηση |
+|---|---|---|
+| `/metrics` | GET | `{"cpu_pct", "mem_mb", "clients", "queue_len", "rx_rate", "proc_latency_ms_p50", "proc_latency_ms_p95", "state"}` |
+| `/migrate` | POST | βλ. §5.2 · επιστρέφει `{"accepted": bool}` |
+| `/health` | GET | `200 OK` |
+
+## 7. Controller
+
+- Δειγματοληψία `/metrics` κάθε **1 s**.
+- Μετρική φόρτου **[TBD]**: `cpu_pct` (εναλλακτικά `proc_latency_ms_p95`).
+- Απόφαση: migration αν ο φόρτος > **HIGH = 70** για **N = 3** συνεχόμενα δείγματα και υπάρχει
+  προορισμός με φόρτο < **LOW = 40**.
+- Cooldown **30 s** μετά από κάθε migration (για τον ίδιο κόμβο και συνολικά), ώστε να μη γίνεται ping-pong.
+- Επιλογή προορισμού: ο fog node με τον μικρότερο φόρτο.
+- Mode `B0`: ο controller μόνο καταγράφει, δεν κάνει migration.
+
+---
+
+## 8. Μορφή logs (όλα τα components)
+
+Μία γραμμή ανά γεγονός, πεδία χωρισμένα με κενό:
+
+```
+<ts_ms> <component> <node> <event> <seq> key=value key=value ...
+```
+
+- `ts_ms`: Unix wall-clock σε ms στα containers. Στους αισθητήρες, χρόνος προσομοίωσης σε ms.
+- `component`: `sensor` | `broker` | `agent` | `controller` | `subscriber` | `loadgen` | `runner`
+- `node`: `n2`, `fog-a`, `ctrl`, ...
+- `seq`: ο αριθμός μέτρησης του §3.6 ή `-` όταν δεν αντιστοιχεί
+- Τιμές χωρίς κενά. Αν χρειάζονται κενά, μπαίνουν σε `"..."`.
+
+Ελάχιστα γεγονότα:
+
+| component | events |
+|---|---|
+| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover gw=`, `energest cpu= lpm= tx= rx=` |
+| broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd` |
+| agent | `mig_start`, `mig_phase phase=`, `mig_done downtime_ms= size_bytes=`, `mig_abort reason=` |
+| controller | `sample node= load=`, `decide src= dst=`, `cooldown` |
+| subscriber | `recv node= seq= via=` |
+| runner | `sync sim_ms= wall_ms=`, `run_start`, `load_start`, `run_end` |
+
+Ο συγχρονισμός ρολογιών γίνεται μέσω του `runner sync` (γεγονός στην αρχή κάθε run, που τυπώνει μαζί sim και wall time).
+
+---
+
+## 9. Μετρικές αξιολόγησης
+
+| Μετρική | Ορισμός | Πηγή |
+|---|---|---|
+| **PDR** | μοναδικά (node, seq) στον subscriber / PUBLISH που έστειλαν οι αισθητήρες | sensor + subscriber |
+| **RTT** (κύρια) | PUBLISH → PUBACK (QoS 1), μετρημένο στον αισθητήρα | sensor |
+| One-way latency (δευτερεύουσα) | sensor ts → subscriber recv, με offset από `runner sync` | sensor + subscriber |
+| **Downtime migration** | FREEZE → ACTIVATE_ACK, καθώς και τo μέγιστο κενό παραλαβών στον subscriber | agent + subscriber |
+| Χρόνος migration | PREPARE → RELEASE, ως προς το μέγεθος κατάστασης | agent |
+| Απώλειες κατά το migration | PUBLISH χωρίς PUBACK στο παράθυρο ±10 s | sensor |
+| Ενέργεια | Energest (CPU, LPM, TX, RX) ανά κόμβο | sensor |
+| CPU/RAM ανά fog | `/metrics` | controller log |
+
+## 10. Πειράματα
+
+- Συστήματα: **B0** (χωρίς αντίδραση), **B1** (client failover), **MIG** (live migration).
+- Μεγέθη: 10 / 25 / 50 αισθητήρες × 3 επαναλήψεις.
+- Sweeps: (α) μέγεθος κατάστασης → χρόνος migration, (β) publish interval ή ένταση φόρτου **[TBD]**.
+- Σενάριο βάσης: όλοι οι αισθητήρες στο fog-a, φόρτος στο fog-a σε t = **[TBD: 120 s]**, διάρκεια run **[TBD: 10 λεπτά]**.
