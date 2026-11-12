@@ -1,0 +1,54 @@
+# Day 2: Fog side only (fog-a, fog-b, subscriber) on the wsnfog IPv6 network.
+# The cooja container joins on Day 4 (Sun 15 Nov). Addresses are fixed by SPEC §2.
+name: wsn-mqtt
+
+x-python-node: &python-node
+  build:
+    context: .
+    dockerfile: python-base.Dockerfile
+  # Placeholder until the broker/subscriber exist.
+  command: ["sleep", "infinity"]
+  init: true
+  cap_add:
+    - NET_ADMIN   # needed later for: ip -6 route add fd00::/64 via fd01::2
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: 0
+
+services:
+  fog-a:
+    <<: *python-node
+    container_name: fog-a
+    hostname: fog-a
+    environment:
+      GW_ID: "1"
+    networks:
+      wsnfog:
+        ipv6_address: fd01::10
+
+  fog-b:
+    <<: *python-node
+    container_name: fog-b
+    hostname: fog-b
+    environment:
+      GW_ID: "2"
+    networks:
+      wsnfog:
+        ipv6_address: fd01::11
+
+  subscriber:
+    <<: *python-node
+    container_name: subscriber
+    hostname: subscriber
+    networks:
+      wsnfog:
+        ipv6_address: fd01::30
+
+networks:
+  wsnfog:
+    name: wsnfog
+    driver: bridge
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd01::/64
+          gateway: fd01::1
