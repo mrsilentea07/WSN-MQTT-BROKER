@@ -100,7 +100,7 @@
       <skin>org.contikios.cooja.plugins.skins.UDGMVisualizerSkin</skin>
       <viewport>4.958311503741838 0.0 0.0 4.958311503741838 -33.18277875787066 -66.32251052179946</viewport>
     </plugin_config>
-    <bounds x="1" y="1" height="400" width="400" />
+    <bounds x="1" y="1" height="400" width="400" z="1" />
   </plugin>
   <plugin>
     org.contikios.cooja.plugins.LogListener
@@ -109,7 +109,7 @@
       <formatted_time />
       <coloring />
     </plugin_config>
-    <bounds x="400" y="160" height="240" width="100" z="3" />
+    <bounds x="11" y="318" height="488" width="662" />
   </plugin>
   <plugin>
     org.contikios.cooja.plugins.TimeLine
@@ -122,7 +122,7 @@
       <showLEDs />
       <zoomfactor>500.0</zoomfactor>
     </plugin_config>
-    <bounds x="0" y="447" height="166" width="500" z="2" />
+    <bounds x="0" y="447" height="166" width="500" z="3" />
   </plugin>
   <plugin>
     org.contikios.cooja.plugins.Notes
@@ -130,7 +130,7 @@
       <notes>Enter notes here</notes>
       <decorations>true</decorations>
     </plugin_config>
-    <bounds x="400" y="0" height="160" width="100" z="1" />
+    <bounds x="400" y="0" height="160" width="100" z="2" />
   </plugin>
   <plugin>
     org.contikios.cooja.serialsocket.SerialSocketServer
