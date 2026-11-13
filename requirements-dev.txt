@@ -1,0 +1,2 @@
+# Test-only dependencies (not needed by the running containers).
+pytest==8.3.4
