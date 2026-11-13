@@ -149,7 +149,7 @@ GwId (MQTT-SN Gateway ID): fog-a = 1, fog-b = 2, fog-c = 3.
 | 0 | 2 | node_id | Cooja mote ID |
 | 2 | 4 | seq | αύξων αριθμός μετρήσεων (από 1) |
 | 6 | 4 | ts_ms | χρόνος προσομοίωσης κατά την αποστολή (ms, mod 2^32) |
-| 10 | 2 | value | ψευδο-μέτρηση (π.χ. θερμοκρασία × 100) |
+| 10 | 2 | value | ψευδο-μέτρηση (π.χ. θερμοκρασία × 100), **signed `int16`** (C: `int16_t`) |
 
 Default publish interval: **[TBD: 10 s]**. Default QoS: 1.
 
