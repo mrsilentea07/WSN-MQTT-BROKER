@@ -2,6 +2,7 @@
 <simconf version="2023090101">
   <simulation>
     <title>MQTT-PROJECT</title>
+    <speedlimit>1.0</speedlimit>
     <randomseed>123456</randomseed>
     <motedelay_us>1000000</motedelay_us>
     <radiomedium>
@@ -139,5 +140,16 @@
       <bound>true</bound>
     </plugin_config>
     <bounds x="0" y="0" height="116" width="362" z="-1" minimized="true" />
+  </plugin>
+  <plugin>
+    org.contikios.cooja.plugins.ScriptRunner
+    <plugin_config>
+      <script>TIMEOUT(10000000000); /* milliseconds, effectively never: keep running */
+/* Headless Cooja needs a controlling plugin. Real time for tunslip6/brokers. */
+sim.setSpeedLimit(1.0);
+while (true) { YIELD(); }</script>
+      <active>true</active>
+    </plugin_config>
+    <bounds x="1037" y="40" height="700" width="600" z="-1" minimized="true" />
   </plugin>
 </simconf>
