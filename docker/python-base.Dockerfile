@@ -6,3 +6,5 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+COPY --chmod=755 fog-entrypoint.sh /usr/local/bin/fog-entrypoint.sh

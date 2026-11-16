@@ -1,5 +1,7 @@
-# Day 2: Fog side only (fog-a, fog-b, subscriber) on the wsnfog IPv6 network.
-# The cooja container joins on Day 4 (Sun 15 Nov). Addresses are fixed by SPEC §2.
+# Full stack on the wsnfog IPv6 network: cooja (router to the WSN fd00::/64),
+# fog-a, fog-b, subscriber. Addresses are fixed by SPEC §2.
+#   xhost +local:docker && docker compose -f docker/compose.yaml up -d   # Cooja GUI
+#   COOJA_GUI=0 docker compose -f docker/compose.yaml up -d             # headless
 name: wsn-mqtt
 
 x-python-node: &python-node
@@ -14,9 +16,41 @@ x-python-node: &python-node
   sysctls:
     net.ipv6.conf.all.disable_ipv6: 0
 
+# Fog nodes also get the route fd00::/64 via fd01::2 (docker/fog-entrypoint.sh).
+x-fog-node: &fog-node
+  <<: *python-node
+  entrypoint: ["fog-entrypoint.sh"]
+
 services:
+  cooja:
+    build:
+      context: ..                       # repo root (the Dockerfile COPYs docker/cooja-start.sh)
+      dockerfile: docker/cooja.Dockerfile
+    image: wsn-mqtt-cooja
+    container_name: cooja
+    hostname: cooja
+    privileged: true                    # /dev/net/tun for tunslip6
+    tty: true
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+      net.ipv6.conf.all.forwarding: 1   # route between tun0 (fd00::/64) and eth0 (fd01::/64)
+    environment:
+      COOJA_GUI: ${COOJA_GUI:-1}
+      CSC: /home/user/wsn-mqtt/wsn/day2-border-router/day2.csc
+      DISPLAY: ${DISPLAY:-:0}
+      LOCAL_UID: ${LOCAL_UID:-1000}
+      LOCAL_GID: ${LOCAL_GID:-1000}
+    volumes:
+      - ${CNG_PATH:-~/contiki-ng}:/home/user/contiki-ng
+      - ..:/home/user/wsn-mqtt
+      - cooja-gradle:/home/user/.gradle
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    networks:
+      wsnfog:
+        ipv6_address: fd01::2
+
   fog-a:
-    <<: *python-node
+    <<: *fog-node
     container_name: fog-a
     hostname: fog-a
     environment:
@@ -26,7 +60,7 @@ services:
         ipv6_address: fd01::10
 
   fog-b:
-    <<: *python-node
+    <<: *fog-node
     container_name: fog-b
     hostname: fog-b
     environment:
@@ -52,3 +86,7 @@ networks:
       config:
         - subnet: fd01::/64
           gateway: fd01::1
+
+volumes:
+  cooja-gradle:
+    name: cooja-gradle   # same volume run-cooja.sh uses, keeps the Gradle cache
