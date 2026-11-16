@@ -1,0 +1,207 @@
+"""Tests for fog/broker.py (Broker v0).
+
+1. Broker.handle() with hand-made datagrams (no sockets).
+2. End-to-end over [::1]: FakeSensor -> broker (asyncio UDP) -> subscriber socket.
+"""
+
+import asyncio
+import json
+
+from fog.broker import Broker, serve
+from fog.mqttsn import (
+    Connack, Connect, Disconnect, Flags, Pingreq, Puback, Publish, Regack, Register,
+    ReturnCode, SensorData, decode, encode,
+)
+from loadgen.fake_sensor import FakeSensor, SensorConfig
+
+S2 = ("fd00::202:2:2:2", 1884)
+S3 = ("fd00::203:3:3:3", 1884)
+SUB = ("fd01::30", 1885)
+
+
+def make_broker() -> Broker:
+    return Broker("fog-a", 1, SUB, clock=lambda: 1000)
+
+
+def send(broker, msg, addr):
+    """Feed one message, return the decoded replies to `addr` and the raw forwards."""
+    out = broker.handle(encode(msg), addr)
+    replies = [decode(d) for d, dst in out if dst == addr]
+    forwards = [json.loads(d) for d, dst in out if dst == SUB]
+    assert len(replies) + len(forwards) == len(out)
+    return replies, forwards
+
+
+def connect_and_register(broker, addr=S2, cid="n2", topic="wsn/2/data") -> int:
+    assert send(broker, Connect(cid), addr)[0] == [Connack(ReturnCode.ACCEPTED)]
+    (regack,), _ = send(broker, Register(0, 1, topic), addr)
+    assert isinstance(regack, Regack) and regack.return_code == ReturnCode.ACCEPTED
+    return regack.topic_id
+
+
+def payload(node=2, seq=5) -> bytes:
+    return SensorData(node, seq, 123456, 2013).pack()
+
+
+# --- CONNECT ---------------------------------------------------------------
+
+def test_connect_creates_session_and_replies_connack():
+    b = make_broker()
+    replies, _ = send(b, Connect("n2", 60), S2)
+    assert replies == [Connack(ReturnCode.ACCEPTED)]
+    s = b.state.clients["n2"]
+    assert (s.addr, s.port, s.keepalive, s.state) == (S2[0], S2[1], 60, "ACTIVE")
+    assert b.state.version == 1
+
+
+def test_reconnect_from_new_address_moves_the_session():
+    b = make_broker()
+    send(b, Connect("n2"), S2)
+    new = ("fd00::202:2:2:2", 4000)
+    send(b, Connect("n2"), new)
+    assert len(b.state.clients) == 1
+    assert b.state.clients["n2"].port == 4000
+    assert send(b, Register(0, 1, "x"), S2) == ([], [])      # old address is forgotten
+
+
+# --- REGISTER --------------------------------------------------------------
+
+def test_register_assigns_global_topic_ids():
+    b = make_broker()
+    t2 = connect_and_register(b, S2, "n2", "wsn/2/data")
+    t3 = connect_and_register(b, S3, "n3", "wsn/3/data")
+    assert (t2, t3) == (1, 2)
+    assert b.state.topics == {"wsn/2/data": 1, "wsn/3/data": 2}
+    assert b.state.clients["n3"].topics == {2: "wsn/3/data"}
+
+
+def test_same_topic_name_gets_same_id():
+    b = make_broker()
+    t_a = connect_and_register(b, S2, "n2", "shared")
+    t_b = connect_and_register(b, S3, "n3", "shared")
+    assert t_a == t_b == 1
+
+
+def test_regack_echoes_msg_id():
+    b = make_broker()
+    send(b, Connect("n2"), S2)
+    (regack,), _ = send(b, Register(0, 4242, "wsn/2/data"), S2)
+    assert regack.msg_id == 4242
+
+
+# --- PUBLISH ---------------------------------------------------------------
+
+def test_publish_qos0_is_forwarded_as_json():
+    b = make_broker()
+    tid = connect_and_register(b)
+    replies, forwards = send(b, Publish(tid, 0, payload(seq=5), Flags(qos=0)), S2)
+    assert replies == []
+    assert forwards == [{"via": "fog-a", "client": "n2", "topic": "wsn/2/data",
+                         "data_hex": payload(seq=5).hex()}]
+    assert SensorData.unpack(bytes.fromhex(forwards[0]["data_hex"])).seq == 5
+
+
+def test_publish_with_unknown_topic_id_gets_puback_invalid_topic():
+    b = make_broker()
+    connect_and_register(b)
+    replies, forwards = send(b, Publish(99, 0, payload(), Flags(qos=0)), S2)
+    assert replies == [Puback(99, 0, ReturnCode.INVALID_TOPIC_ID)]
+    assert forwards == []
+
+
+def test_topic_id_of_another_client_is_invalid():
+    b = make_broker()
+    connect_and_register(b, S2, "n2", "wsn/2/data")     # topic 1 belongs to n2
+    send(b, Connect("n3"), S3)
+    replies, forwards = send(b, Publish(1, 0, payload(), Flags(qos=0)), S3)
+    assert replies[0].return_code == ReturnCode.INVALID_TOPIC_ID and forwards == []
+
+
+def test_publish_before_connect_is_dropped(capsys):
+    b = make_broker()
+    assert b.handle(encode(Publish(1, 0, payload(), Flags(qos=0))), S2) == []
+    assert "drop - reason=not_connected" in capsys.readouterr().out
+
+
+def test_qos1_is_not_handled_yet(capsys):
+    b = make_broker()
+    tid = connect_and_register(b)
+    assert send(b, Publish(tid, 7, payload(), Flags(qos=1)), S2) == ([], [])
+    assert "reason=qos1_not_yet" in capsys.readouterr().out
+
+
+# --- other -----------------------------------------------------------------
+
+def test_disconnect_removes_session():
+    b = make_broker()
+    connect_and_register(b)
+    send(b, Disconnect(), S2)
+    assert b.state.clients == {}
+    assert b.handle(encode(Register(0, 2, "x")), S2) == []
+
+
+def test_garbage_is_dropped_with_codec_reason(capsys):
+    b = make_broker()
+    assert b.handle(b"\x05\x0c\x00", S2) == []
+    assert "drop - reason=bad_length" in capsys.readouterr().out
+
+
+def test_unsupported_type_is_dropped(capsys):
+    b = make_broker()
+    send(b, Connect("n2"), S2)
+    assert send(b, Pingreq(), S2) == ([], [])
+    assert "reason=unsupported_pingreq" in capsys.readouterr().out
+
+
+def test_version_counts_state_changes():
+    b = make_broker()
+    connect_and_register(b)                   # CONNECT + REGISTER
+    send(b, Disconnect(), S2)
+    assert b.state.version == 3
+
+
+def test_stats_and_last_seen():
+    t = [1000]
+    b = Broker("fog-a", 1, SUB, clock=lambda: t[0])
+    tid = connect_and_register(b)
+    t[0] = 5000
+    send(b, Publish(tid, 0, payload(), Flags(qos=0)), S2)
+    s = b.state.clients["n2"]
+    assert s.last_seen_ms == 5000
+    assert s.stats == {"rx": 3, "tx": 2}       # rx: CONNECT, REGISTER, PUBLISH; tx: CONNACK, REGACK
+
+
+# --- end to end over UDP ---------------------------------------------------
+
+class Collector(asyncio.DatagramProtocol):
+    def __init__(self):
+        self.docs = []
+
+    def datagram_received(self, data, addr):
+        self.docs.append(json.loads(data))
+
+
+async def end_to_end(count: int):
+    loop = asyncio.get_running_loop()
+    sub_t, sub = await loop.create_datagram_endpoint(Collector, local_addr=("::1", 0))
+    sub_addr = sub_t.get_extra_info("sockname")[:2]
+    broker = Broker("fog-a", 1, sub_addr)
+    br_t = await serve(broker, host="::1", port=0)
+    br_port = br_t.get_extra_info("sockname")[1]
+    cfg = SensorConfig(broker="::1", port=br_port, node_id=100, local_port=0, qos=0,
+                       timeout=0.5)
+    try:
+        stats = await FakeSensor(cfg).run(count=count, interval=0.01)
+        await asyncio.sleep(0.1)
+    finally:
+        br_t.close()
+        sub_t.close()
+    return stats, sub.docs, broker
+
+
+def test_fake_sensor_through_broker_to_subscriber():
+    stats, docs, broker = asyncio.run(end_to_end(5))
+    assert stats == {"sent": 5, "acked": 0, "failed": 0}
+    assert [SensorData.unpack(bytes.fromhex(d["data_hex"])).seq for d in docs] == [0, 1, 2, 3, 4]
+    assert {(d["via"], d["client"], d["topic"]) for d in docs} == {("fog-a", "n100", "wsn/100/data")}
+    assert broker.state.clients == {}          # the sensor disconnected at the end

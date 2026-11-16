@@ -8,9 +8,14 @@ x-python-node: &python-node
   build:
     context: .
     dockerfile: python-base.Dockerfile
-  # Placeholder until the broker/subscriber exist.
+  # Placeholder for services without their own program yet (subscriber).
   command: ["sleep", "infinity"]
   init: true
+  volumes:
+    - ..:/app:ro          # repo code (fog/, loadgen/, ...); read-only, no rebuild per change
+  environment: &python-env
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
   cap_add:
     - NET_ADMIN   # needed later for: ip -6 route add fd00::/64 via fd01::2
   sysctls:
@@ -20,6 +25,7 @@ x-python-node: &python-node
 x-fog-node: &fog-node
   <<: *python-node
   entrypoint: ["fog-entrypoint.sh"]
+  command: ["python", "-m", "fog.broker"]   # MQTT-SN broker on UDP 1884 (SPEC §3)
 
 services:
   cooja:
@@ -54,6 +60,7 @@ services:
     container_name: fog-a
     hostname: fog-a
     environment:
+      <<: *python-env
       GW_ID: "1"
     networks:
       wsnfog:
@@ -64,6 +71,7 @@ services:
     container_name: fog-b
     hostname: fog-b
     environment:
+      <<: *python-env
       GW_ID: "2"
     networks:
       wsnfog:
