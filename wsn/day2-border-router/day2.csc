@@ -49,9 +49,9 @@
     </motetype>
     <motetype>
       org.contikios.cooja.contikimote.ContikiMoteType
-      <description>node</description>
-      <source>[CONFIG_DIR]/udp-client/udp-client.c</source>
-      <commands>$(MAKE) -j$(CPUS) udp-client.cooja TARGET=cooja</commands>
+      <description>sensor</description>
+      <source>[CONFIG_DIR]/../sensor/sensor.c</source>
+      <commands>$(MAKE) -j$(CPUS) sensor.cooja TARGET=cooja</commands>
       <moteinterface>org.contikios.cooja.interfaces.Position</moteinterface>
       <moteinterface>org.contikios.cooja.interfaces.Battery</moteinterface>
       <moteinterface>org.contikios.cooja.contikimote.interfaces.ContikiVib</moteinterface>
@@ -147,12 +147,14 @@
       <script>TIMEOUT(10000000000); /* milliseconds, effectively never: keep running */
 /* Headless Cooja needs a controlling plugin. Real time for tunslip6/brokers. */
 sim.setSpeedLimit(1.0);
-/* Mote output -> $MOTE_LOG (one line per print: sim_time_us mote_id text), new file per run. */
+/* Mote output -> $MOTE_LOG (one line per print: sim_time_us mote_id text), new file per run.
+   Binary SLIP frames of the border router (mote 1) are not text and are skipped. */
 var path = java.lang.System.getenv("MOTE_LOG");
 var out = path ? new java.io.FileWriter(path, false) : null;
+var text = /^[\x20-\x7e\t\r]*$/;
 while (true) {
   YIELD();
-  if (out) { out.write(time + " " + id + " " + msg + "\n"); out.flush(); }
+  if (out &amp;&amp; text.test(msg)) { out.write(time + " " + id + " " + msg + "\n"); out.flush(); }
 }</script>
       <active>true</active>
     </plugin_config>

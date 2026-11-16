@@ -9,7 +9,8 @@
 |---|---|---|
 | `border-router/` | `examples/rpl-border-router` | RPL root + SLIP προς `tunslip6`, webserver με κόμβους/routes |
 | `node/` | `examples/hello-world` | Απλός κόμβος (δεν χρησιμοποιείται πια στη `day2.csc`): μπαίνει στο RPL, απαντά σε ping |
-| `udp-client/` | `examples/rpl-udp` (client) | Motes 2–3: κάθε 10 s MQTT-SN CONNECT στο `[fd01::10]:1884`, log του CONNACK (έλεγχοι 4–5) |
+| `udp-client/` | `examples/rpl-udp` (client) | Έλεγχος 4 (ιστορικό): CONNECT κάθε 10 s. Δεν χρησιμοποιείται πια στη `day2.csc` |
+| `../sensor/` | δικός μας κώδικας | **Motes 2–3**: MQTT-SN client (state machine), βλ. `wsn/sensor/README.md` |
 
 Τα Makefile βρίσκουν το Contiki-NG με `CONTIKI ?= ../../../../contiki-ng`
 (repo και `contiki-ng` είναι αδέρφια στο `$HOME` και στο `/home/user` του container).

@@ -29,7 +29,8 @@ done
 
 # (4)
 echo "[cooja-start] port 60001 open, starting tunslip6"
-make -C "$BR_DIR" TARGET=cooja connect-router-cooja &
+# TUNSLIP6_FLAGS: extra tunslip6 options; compose sets -v1 (DECISIONS #D8). Others: -v5 = hex dump
+make -C "$BR_DIR" TARGET=cooja connect-router-cooja PREFIX="${TUNSLIP6_FLAGS:-} fd00::1/64" &
 
 wait -n
 echo "[cooja-start] Cooja or tunslip6 exited, stopping"

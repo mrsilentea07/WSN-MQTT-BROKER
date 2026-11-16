@@ -37,6 +37,19 @@
 **Γιατί:** διαβάζεται με tcpdump και στα logs. Το `via` δείχνει ποιος broker προώθησε, που χρειάζεται για να φαίνεται η αλλαγή broker στο migration. Ο subscriber αποκωδικοποιεί το payload με το `SensorData.unpack()` που ήδη υπάρχει.
 **Εναλλακτικές:** αυτούσια bytes του MQTT-SN PUBLISH (πιο λιτό, αλλά ο subscriber δεν ξέρει ούτε τον broker ούτε το όνομα του topic).
 
+### #D8 · 2026-11-16 · Το tunslip6 τρέχει με `-v1`
+**Πρόβλημα:** με το default `verbose=2` (και 3, 5+) το tunslip6, σε κάθε byte `0x0a` (`\n`), ελέγχει αν
+τα bytes που έχει λάβει ως τότε «μοιάζουν με κείμενο» (δέχεται και `0x00`). Αν ναι, τα τυπώνει και τα
+πετά. Οι αισθητήρες στέλνουν IPv6 με μηδενικό flow label, οπότε ένα πακέτο με payload length 10
+(UDP 8 + MQTT-SN 2: PINGREQ, DISCONNECT) αρχίζει `60 00 00 00 00 0a`. Τα 6 πρώτα bytes χάνονται, το
+`write()` στο `tun0` δίνει `EINVAL` και το tunslip6 τερματίζει (`err(1)`), οπότε πέφτει όλη η γέφυρα.
+**Απόφαση:** `TUNSLIP6_FLAGS=-v1` στο compose. Στο `-v1` ο έλεγχος «κειμένου» γίνεται μόνο σε ολόκληρο
+frame, και ένα IPv6 πακέτο δεν περνά ποτέ (π.χ. bytes `fd` των διευθύνσεων). Οι γραμμές debug του
+border router (`\r…`) τυπώνονται κανονικά.
+**Εναλλακτικές:** patch στο `tools/serial-io/tunslip6.c` (δεν αλλάζουμε το Contiki-NG), padding στα
+μηνύματα 2 bytes (παραβιάζει την προδιαγραφή MQTT-SN).
+**Πώς βρέθηκε:** hex dump του tunslip6 (`TUNSLIP6_FLAGS=-v5`) στο πρώτο PINGREQ του `wsn/sensor`.
+
 ---
 
 ## Ανοιχτά [TBD] από τη SPEC v1

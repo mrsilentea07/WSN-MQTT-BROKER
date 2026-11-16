@@ -48,6 +48,10 @@ services:
       COOJA_GUI: ${COOJA_GUI:-0}        # 0 = headless, simulation starts by itself
       CSC: /home/user/wsn-mqtt/wsn/day2-border-router/day2.csc
       MOTE_LOG: /home/user/wsn-mqtt/logs/motes.log   # mote output (ScriptRunner in the .csc)
+      # -v1 is required: at the default -v2 (and -v3, -v5+) tunslip6 treats the bytes before
+      # a 0x0a as a text line and drops them, which corrupts IPv6 packets with payload
+      # length 10 (e.g. MQTT-SN PINGREQ/DISCONNECT) and kills tunslip6. See DECISIONS #D8.
+      TUNSLIP6_FLAGS: ${TUNSLIP6_FLAGS:--v1}
       DISPLAY: ${DISPLAY:-:0}
       LOCAL_UID: ${LOCAL_UID:-1000}
       LOCAL_GID: ${LOCAL_GID:-1000}

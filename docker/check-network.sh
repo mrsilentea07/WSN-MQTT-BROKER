@@ -2,7 +2,8 @@
 # Network checks 3-5 (plan §2.5) against the running compose stack:
 #   0. cooja becomes healthy (tunslip6 up + simulation running)
 #   3. fog-a pings tun0, the border router and motes 2-3
-#   4. motes 2-3 reach the broker on fog-a (rx CONNECT) and get CONNACK back
+#   4. motes 2-3 (wsn/sensor) reach the broker on fog-a: CONNECT/CONNACK and
+#      REGISTER/REGACK, i.e. the MQTT-SN client reaches state ACTIVE
 # Usage (from the repo root):
 #   docker compose -f docker/compose.yaml up -d --build && ./docker/check-network.sh
 set -uo pipefail
@@ -42,15 +43,20 @@ for n in "${MOTES[@]}"; do
   wait_for 90 "fog-a -> $a (mote $n, RPL)" docker exec fog-a ping6 -c1 -W2 "$a"
 done
 
-echo "== 4. MQTT-SN CONNECT/CONNACK sensor <-> broker"
+echo "== 4. MQTT-SN sensor <-> broker"
 for n in "${MOTES[@]}"; do
+  src="src=\[fd00::20$n:$n:$n:$n\]:1884"
   wait_for 60 "broker fog-a rx CONNECT from mote $n" \
-    sh -c "docker logs fog-a 2>&1 | grep -q 'rx - type=CONNECT src=\[fd00::20$n:$n:$n:$n\]:1884'"
+    sh -c "docker logs fog-a 2>&1 | grep -q 'rx - type=CONNECT $src'"
   wait_for 30 "mote $n got CONNACK (rc=0)" \
     grep -q "sensor n$n connack - rc=0" "$MOTE_LOG"
+  wait_for 30 "broker fog-a rx REGISTER from mote $n" \
+    sh -c "docker logs fog-a 2>&1 | grep -q 'rx - type=REGISTER $src'"
+  wait_for 30 "mote $n got REGACK and is ACTIVE" \
+    grep -q "sensor n$n state - from=REGISTERING to=ACTIVE" "$MOTE_LOG"
 done
 
 echo
 if ((fail)); then echo "RESULT: FAIL"; exit 1; fi
-grep -h 'connack' "$MOTE_LOG" | tail -2 | sed 's/^/  last: /'
+grep -h 'regack' "$MOTE_LOG" | tail -2 | sed 's/^/  last: /'
 echo "RESULT: PASS"
