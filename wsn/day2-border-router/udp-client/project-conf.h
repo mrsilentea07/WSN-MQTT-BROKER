@@ -6,5 +6,6 @@
 #define BROKER_PORT      1884
 #define CLIENT_PORT      1884
 #define SEND_INTERVAL    (10 * CLOCK_SECOND)
+#define KEEPALIVE_S      60
 
 #endif /* PROJECT_CONF_H_ */

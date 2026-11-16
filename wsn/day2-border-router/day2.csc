@@ -147,7 +147,13 @@
       <script>TIMEOUT(10000000000); /* milliseconds, effectively never: keep running */
 /* Headless Cooja needs a controlling plugin. Real time for tunslip6/brokers. */
 sim.setSpeedLimit(1.0);
-while (true) { YIELD(); }</script>
+/* Mote output -> $MOTE_LOG (one line per print: sim_time_us mote_id text), new file per run. */
+var path = java.lang.System.getenv("MOTE_LOG");
+var out = path ? new java.io.FileWriter(path, false) : null;
+while (true) {
+  YIELD();
+  if (out) { out.write(time + " " + id + " " + msg + "\n"); out.flush(); }
+}</script>
       <active>true</active>
     </plugin_config>
     <bounds x="1037" y="40" height="700" width="600" z="-1" minimized="true" />

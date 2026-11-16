@@ -35,3 +35,6 @@ docker/.env
 .idea/
 *.swp
 .DS_Store
+
+# ---- Runtime logs (mote output etc.) ----
+logs/

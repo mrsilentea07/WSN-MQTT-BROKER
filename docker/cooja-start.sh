@@ -11,6 +11,9 @@ CSC="${CSC:-/home/user/wsn-mqtt/wsn/day2-border-router/day2.csc}"
 BR_DIR="${BR_DIR:-$(dirname "$CSC")/border-router}"
 COOJA_GUI="${COOJA_GUI:-0}"   # 1 = GUI (development), 0 = headless, auto-starts (experiments)
 
+# Mote output file written by the ScriptRunner in the .csc (directory must exist)
+if [ -n "${MOTE_LOG:-}" ]; then mkdir -p "$(dirname "$MOTE_LOG")"; fi
+
 # (1)+(2)
 if [ "$COOJA_GUI" = 1 ]; then ARGS="$CSC"; else ARGS="--no-gui $CSC"; fi
 echo "[cooja-start] starting Cooja: $ARGS"

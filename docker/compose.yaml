@@ -1,7 +1,8 @@
 # Full stack on the wsnfog IPv6 network: cooja (router to the WSN fd00::/64),
-# fog-a, fog-b, subscriber. Addresses are fixed by SPEC §2.
-#   xhost +local:docker && docker compose -f docker/compose.yaml up -d   # Cooja GUI
-#   COOJA_GUI=0 docker compose -f docker/compose.yaml up -d             # headless
+# fog-a, fog-b, subscriber. Addresses are fixed by SPEC §2. See README.md.
+#   docker compose -f docker/compose.yaml up -d                 # headless (default)
+#   xhost +local:docker && COOJA_GUI=1 DISPLAY=:1 docker compose -f docker/compose.yaml up -d
+#   docker compose -f docker/compose.yaml up -d --no-deps fog-a # fog side without Cooja
 name: wsn-mqtt
 
 x-python-node: &python-node
@@ -26,6 +27,9 @@ x-fog-node: &fog-node
   <<: *python-node
   entrypoint: ["fog-entrypoint.sh"]
   command: ["python", "-m", "fog.broker"]   # MQTT-SN broker on UDP 1884 (SPEC §3)
+  depends_on:
+    cooja:
+      condition: service_healthy            # start once the WSN bridge works (plan §2.5, check 5)
 
 services:
   cooja:
@@ -41,8 +45,9 @@ services:
       net.ipv6.conf.all.disable_ipv6: 0
       net.ipv6.conf.all.forwarding: 1   # route between tun0 (fd00::/64) and eth0 (fd01::/64)
     environment:
-      COOJA_GUI: ${COOJA_GUI:-1}
+      COOJA_GUI: ${COOJA_GUI:-0}        # 0 = headless, simulation starts by itself
       CSC: /home/user/wsn-mqtt/wsn/day2-border-router/day2.csc
+      MOTE_LOG: /home/user/wsn-mqtt/logs/motes.log   # mote output (ScriptRunner in the .csc)
       DISPLAY: ${DISPLAY:-:0}
       LOCAL_UID: ${LOCAL_UID:-1000}
       LOCAL_GID: ${LOCAL_GID:-1000}
@@ -51,6 +56,14 @@ services:
       - ..:/home/user/wsn-mqtt
       - cooja-gradle:/home/user/.gradle
       - /tmp/.X11-unix:/tmp/.X11-unix
+    # Healthy = tunslip6 is up (tun0 has fd00::1) and the simulation runs
+    # (the border router answers). Does not touch the SerialSocketServer port.
+    healthcheck:
+      test: ["CMD-SHELL", "ip -6 addr show dev tun0 | grep -q 'fd00::1/64' && ping6 -c1 -W2 fd00::201:1:1:1 >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 300s                # first start builds the firmware
     networks:
       wsnfog:
         ipv6_address: fd01::2
