@@ -50,8 +50,8 @@
     <motetype>
       org.contikios.cooja.contikimote.ContikiMoteType
       <description>node</description>
-      <source>[CONFIG_DIR]/node/hello-world.c</source>
-      <commands>$(MAKE) -j$(CPUS) hello-world.cooja TARGET=cooja</commands>
+      <source>[CONFIG_DIR]/udp-client/udp-client.c</source>
+      <commands>$(MAKE) -j$(CPUS) udp-client.cooja TARGET=cooja</commands>
       <moteinterface>org.contikios.cooja.interfaces.Position</moteinterface>
       <moteinterface>org.contikios.cooja.interfaces.Battery</moteinterface>
       <moteinterface>org.contikios.cooja.contikimote.interfaces.ContikiVib</moteinterface>
