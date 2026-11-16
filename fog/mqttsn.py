@@ -1,6 +1,6 @@
 """MQTT-SN codec (SPEC §3): turns messages into bytes and bytes into messages.
 
-Shared by the broker (fog/broker.py) and the fake sensor (tests/fake_sensor.py),
+Shared by the broker (fog/broker.py) and the fake sensor (loadgen/fake_sensor.py),
 so the wire format is defined in exactly one place.
 
 All multi-byte fields are big-endian (struct format "!").
