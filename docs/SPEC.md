@@ -44,7 +44,7 @@
 | fog-a / fog-b / fog-c | `fd01::10` / `::11` / `::12` | UDP 1884 MQTT-SN · TCP 7000 migration · TCP 8000 metrics/εντολές |
 | controller | `fd01::20` | |
 | loadgen | `fd01::21` | |
-| subscriber | `fd01::30` | UDP 1885 (προώθηση δεδομένων από brokers) **[TBD]** |
+| subscriber | `fd01::30` | UDP 1885 (προώθηση δεδομένων από brokers, JSON, βλ. §3.8) |
 
 Routes: κάθε container που μιλά με αισθητήρες έχει `ip -6 route add fd00::/64 via fd01::2`.
 
@@ -157,6 +157,24 @@ Default publish interval: **[TBD: 10 s]**. Default QoS: 1.
 - Keep-alive: ο broker θεωρεί τον client νεκρό μετά από `1.5 × Duration` χωρίς κανένα μήνυμα.
 - Διπλότυπα QoS 1: ο broker κρατά ανά client το τελευταίο **[TBD: 16]** MsgId. Σε διπλότυπο
   ξαναστέλνει PUBACK χωρίς να προωθήσει ξανά.
+
+### 3.8 Προώθηση broker → subscriber
+Κάθε PUBLISH που δέχεται ο broker προωθείται στον subscriber `[fd01::30]:1885` ως **ένα UDP
+datagram με ένα JSON object** (UTF-8, χωρίς newline):
+
+```json
+{"via": "fog-a", "client": "n2", "topic": "wsn/2/data", "data_hex": "0002000000050001d4c007dd"}
+```
+
+| Πεδίο | Τι είναι |
+|---|---|
+| `via` | ποιος broker προώθησε (hostname: `fog-a`, `fog-b`, `fog-c`). Δείχνει την αλλαγή broker στο migration |
+| `client` | ClientId του αποστολέα (`n<NodeID>`) |
+| `topic` | όνομα topic (όχι TopicId, γιατί τα TopicId είναι εσωτερικά του broker) |
+| `data_hex` | τα bytes του Data του PUBLISH σε hex (για αισθητήρες: το payload 12 bytes του §3.6) |
+
+Ο subscriber αποκωδικοποιεί το `data_hex` με τη μορφή του §3.6 και γράφει `recv node= seq= via=` (§8).
+Βλ. DECISIONS #D7.
 
 ---
 

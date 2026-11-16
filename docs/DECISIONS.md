@@ -32,13 +32,18 @@
 - Άτομο **Β (Fog)**:fj (broker, κατάσταση, migration, controller, loadgen, subscriber)
 - Κοινά: SPEC, πειράματα, ανάλυση.
 
+### #D7 · 2026-11-16 · Προώθηση broker → subscriber: JSON πάνω σε UDP 1885
+**Τι:** ένα datagram ανά PUBLISH με `{"via", "client", "topic", "data_hex"}` (SPEC §3.8).
+**Γιατί:** διαβάζεται με tcpdump και στα logs. Το `via` δείχνει ποιος broker προώθησε, που χρειάζεται για να φαίνεται η αλλαγή broker στο migration. Ο subscriber αποκωδικοποιεί το payload με το `SensorData.unpack()` που ήδη υπάρχει.
+**Εναλλακτικές:** αυτούσια bytes του MQTT-SN PUBLISH (πιο λιτό, αλλά ο subscriber δεν ξέρει ούτε τον broker ούτε το όνομα του topic).
+
 ---
 
 ## Ανοιχτά [TBD] από τη SPEC v1
 - [ ] Payload 12 bytes (§3.6) και publish interval
 - [ ] Timeout και αριθμός retransmit για QoS 1 (§3.4)
 - [ ] Παράθυρο διπλότυπων MsgId (§3.7)
-- [ ] Θύρα subscriber και τρόπος προώθησης από τον broker (§2)
+- [x] Θύρα subscriber και τρόπος προώθησης από τον broker (§2, §3.8, #D7)
 - [ ] Παράμετροι pre-copy και timeouts migration (§5.3, §5.4)
 - [ ] Μετρική φόρτου του controller: CPU ή latency (§7)
 - [ ] Διάρκεια run, χρόνος εκκίνησης φόρτου, δεύτερο sweep (§10)
