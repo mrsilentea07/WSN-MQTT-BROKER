@@ -1,4 +1,4 @@
-"""Tests for fog/broker.py (Broker v0).
+"""Tests for fog/broker.py.
 
 1. Broker.handle() with hand-made datagrams (no sockets).
 2. End-to-end over [::1]: FakeSensor -> broker (asyncio UDP) -> subscriber socket.
@@ -7,10 +7,10 @@
 import asyncio
 import json
 
-from fog.broker import Broker, serve
+from fog.broker import DUP_WINDOW, Broker, serve
 from fog.mqttsn import (
-    Connack, Connect, Disconnect, Flags, Pingreq, Puback, Publish, Regack, Register,
-    ReturnCode, SensorData, decode, encode,
+    Connack, Connect, Disconnect, Flags, Pingreq, Pingresp, Puback, Publish, Regack,
+    Register, ReturnCode, SensorData, decode, encode,
 )
 from loadgen.fake_sensor import FakeSensor, SensorConfig
 
@@ -123,11 +123,109 @@ def test_publish_before_connect_is_dropped(capsys):
     assert "drop - reason=not_connected" in capsys.readouterr().out
 
 
-def test_qos1_is_not_handled_yet(capsys):
+# --- QoS 1 -----------------------------------------------------------------
+
+def test_qos1_is_forwarded_and_acked():
     b = make_broker()
     tid = connect_and_register(b)
-    assert send(b, Publish(tid, 7, payload(), Flags(qos=1)), S2) == ([], [])
-    assert "reason=qos1_not_yet" in capsys.readouterr().out
+    replies, forwards = send(b, Publish(tid, 7, payload(seq=5), Flags(qos=1)), S2)
+    assert replies == [Puback(tid, 7, ReturnCode.ACCEPTED)]
+    assert len(forwards) == 1 and forwards[0]["client"] == "n2"
+    assert b.state.clients["n2"].recent_msgids == [7]
+
+
+def test_qos1_duplicate_is_acked_but_not_forwarded_again(capsys):
+    b = make_broker()
+    tid = connect_and_register(b)
+    send(b, Publish(tid, 7, payload(seq=5), Flags(qos=1)), S2)
+    replies, forwards = send(b, Publish(tid, 7, payload(seq=5), Flags(qos=1, dup=True)), S2)
+    assert replies == [Puback(tid, 7, ReturnCode.ACCEPTED)]
+    assert forwards == []
+    assert "broker fog-a dup 5 client=n2 msg_id=7 dup_flag=1" in capsys.readouterr().out
+
+
+def test_dup_window_remembers_only_the_last_msgids():
+    b = make_broker()
+    tid = connect_and_register(b)
+    for mid in range(1, DUP_WINDOW + 2):          # 17 messages: MsgId 1 falls out
+        send(b, Publish(tid, mid, payload(seq=mid), Flags(qos=1)), S2)
+    assert b.state.clients["n2"].recent_msgids == list(range(2, DUP_WINDOW + 2))
+    _, forwards = send(b, Publish(tid, 1, payload(seq=1), Flags(qos=1)), S2)
+    assert len(forwards) == 1                     # forgotten -> treated as new
+    _, forwards = send(b, Publish(tid, DUP_WINDOW + 1, payload(), Flags(qos=1)), S2)
+    assert forwards == []                         # still remembered -> duplicate
+
+
+def test_dup_detection_is_per_client():
+    b = make_broker()
+    t2 = connect_and_register(b, S2, "n2", "wsn/2/data")
+    t3 = connect_and_register(b, S3, "n3", "wsn/3/data")
+    send(b, Publish(t2, 7, payload(node=2), Flags(qos=1)), S2)
+    _, forwards = send(b, Publish(t3, 7, payload(node=3), Flags(qos=1)), S3)
+    assert len(forwards) == 1                     # same MsgId, other client: not a dup
+
+
+def test_qos1_unknown_topic_puback_echoes_msg_id():
+    b = make_broker()
+    connect_and_register(b)
+    replies, forwards = send(b, Publish(99, 42, payload(), Flags(qos=1)), S2)
+    assert replies == [Puback(99, 42, ReturnCode.INVALID_TOPIC_ID)] and forwards == []
+
+
+# --- PINGREQ / keep-alive ----------------------------------------------------
+
+def test_pingreq_gets_pingresp_and_refreshes_last_seen():
+    t = [1000]
+    b = Broker("fog-a", 1, SUB, clock=lambda: t[0])
+    send(b, Connect("n2", 60), S2)
+    t[0] = 50_000
+    assert send(b, Pingreq(), S2) == ([Pingresp()], [])
+    assert b.state.clients["n2"].last_seen_ms == 50_000
+
+
+def test_keepalive_timeout_marks_client_lost_after_1_5x(capsys):
+    t = [0]
+    b = Broker("fog-a", 1, SUB, clock=lambda: t[0])
+    send(b, Connect("n2", 60), S2)                # lost after 90 s of silence
+    t[0] = 90_000
+    assert b.tick() == []                         # exactly 1.5x: not yet
+    t[0] = 90_001
+    assert b.tick() == ["n2"]
+    assert b.state.clients["n2"].state == "LOST"
+    assert "broker fog-a client_lost - client=n2 silent_ms=90001 keepalive=60" in \
+        capsys.readouterr().out
+    assert b.tick() == []                         # reported once
+
+
+def test_traffic_keeps_client_alive():
+    t = [0]
+    b = Broker("fog-a", 1, SUB, clock=lambda: t[0])
+    send(b, Connect("n2", 60), S2)
+    for t[0] in range(60_000, 400_000, 60_000):   # a PINGREQ every 60 s
+        send(b, Pingreq(), S2)
+        assert b.tick() == []
+    assert b.state.clients["n2"].state == "ACTIVE"
+
+
+def test_lost_client_is_dropped_until_it_reconnects(capsys):
+    t = [0]
+    b = Broker("fog-a", 1, SUB, clock=lambda: t[0])
+    tid = connect_and_register(b)
+    t[0] = 100_000
+    b.tick()
+    assert send(b, Publish(tid, 0, payload(), Flags(qos=0)), S2) == ([], [])
+    assert send(b, Pingreq(), S2) == ([], [])
+    assert "drop - reason=client_lost client=n2" in capsys.readouterr().out
+    assert send(b, Connect("n2"), S2)[0] == [Connack(ReturnCode.ACCEPTED)]
+    assert b.state.clients["n2"].state == "ACTIVE"
+
+
+def test_keepalive_zero_never_expires():
+    t = [0]
+    b = Broker("fog-a", 1, SUB, clock=lambda: t[0])
+    send(b, Connect("n2", 0), S2)
+    t[0] = 10**9
+    assert b.tick() == []
 
 
 # --- other -----------------------------------------------------------------
@@ -149,8 +247,8 @@ def test_garbage_is_dropped_with_codec_reason(capsys):
 def test_unsupported_type_is_dropped(capsys):
     b = make_broker()
     send(b, Connect("n2"), S2)
-    assert send(b, Pingreq(), S2) == ([], [])
-    assert "reason=unsupported_pingreq" in capsys.readouterr().out
+    assert send(b, Connack(), S2) == ([], [])     # a client never sends CONNACK
+    assert "reason=unsupported_connack" in capsys.readouterr().out
 
 
 def test_version_counts_state_changes():
@@ -181,17 +279,17 @@ class Collector(asyncio.DatagramProtocol):
         self.docs.append(json.loads(data))
 
 
-async def end_to_end(count: int):
+async def end_to_end(count: int, qos: int = 0):
     loop = asyncio.get_running_loop()
     sub_t, sub = await loop.create_datagram_endpoint(Collector, local_addr=("::1", 0))
     sub_addr = sub_t.get_extra_info("sockname")[:2]
     broker = Broker("fog-a", 1, sub_addr)
     br_t = await serve(broker, host="::1", port=0)
     br_port = br_t.get_extra_info("sockname")[1]
-    cfg = SensorConfig(broker="::1", port=br_port, node_id=100, local_port=0, qos=0,
+    cfg = SensorConfig(broker="::1", port=br_port, node_id=100, local_port=0, qos=qos,
                        timeout=0.5)
     try:
-        stats = await FakeSensor(cfg).run(count=count, interval=0.01)
+        stats = await FakeSensor(cfg).run(count=count, interval=0.01, ping=True)
         await asyncio.sleep(0.1)
     finally:
         br_t.close()
@@ -205,3 +303,9 @@ def test_fake_sensor_through_broker_to_subscriber():
     assert [SensorData.unpack(bytes.fromhex(d["data_hex"])).seq for d in docs] == [0, 1, 2, 3, 4]
     assert {(d["via"], d["client"], d["topic"]) for d in docs} == {("fog-a", "n100", "wsn/100/data")}
     assert broker.state.clients == {}          # the sensor disconnected at the end
+
+
+def test_fake_sensor_qos1_end_to_end():
+    stats, docs, _ = asyncio.run(end_to_end(5, qos=1))
+    assert stats == {"sent": 5, "acked": 5, "failed": 0}
+    assert len(docs) == 5

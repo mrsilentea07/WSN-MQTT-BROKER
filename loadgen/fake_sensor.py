@@ -2,8 +2,8 @@
 
 Behaves like the Contiki-NG client of SPEC §3:
     CONNECT -> CONNACK, REGISTER "wsn/<id>/data" -> REGACK (topic id),
-    PUBLISH x N with a SensorData payload (QoS 0, or QoS 1 with PUBACK + RTT),
-    DISCONNECT.
+    PUBLISH x N with a SensorData payload (QoS 1 with PUBACK + RTT by default,
+    SPEC §3.6; or QoS 0), optional PINGREQ -> PINGRESP, DISCONNECT.
 Requests that expect a reply are resent after `timeout` s, up to `attempts`
 sends in total; a resent PUBLISH carries DUP=1 and the same MsgId.
 
@@ -29,8 +29,8 @@ if __package__ in (None, ""):  # run as a script: make "fog" importable
 
 from fog.eventlog import log_event
 from fog.mqttsn import (
-    Connack, Connect, DecodeError, Disconnect, Flags, Message, Puback, Publish,
-    Regack, Register, ReturnCode, SensorData, decode, encode,
+    Connack, Connect, DecodeError, Disconnect, Flags, Message, Pingreq, Pingresp, Puback,
+    Publish, Regack, Register, ReturnCode, SensorData, decode, encode,
 )
 
 
@@ -44,7 +44,7 @@ class SensorConfig:
     port: int = 1884
     node_id: int = 100
     local_port: int = 1884          # SPEC §3.1: fixed client port; 0 = any free port
-    qos: int = 0
+    qos: int = 1                    # SPEC §3.6: default QoS 1
     keepalive: int = 60
     timeout: float = 2.0            # SPEC §3.4 [TBD: 2 s]
     attempts: int = 3               # SPEC §3.4 [TBD: 3]
@@ -166,18 +166,29 @@ class FakeSensor:
                   rc=int(reply.return_code))
         return rtt_ms
 
+    async def ping(self) -> float:
+        """PINGREQ -> PINGRESP (keep-alive). Returns the RTT in ms."""
+        log_event("loadgen", self.node, "ping")
+        t0 = time.monotonic()
+        await self._request([Pingreq()], lambda m: isinstance(m, Pingresp))
+        rtt_ms = (time.monotonic() - t0) * 1000
+        log_event("loadgen", self.node, "pingresp", rtt_ms=round(rtt_ms, 1))
+        return rtt_ms
+
     def disconnect(self) -> None:
         log_event("loadgen", self.node, "disconnect")
         self._send(Disconnect())
 
     # -- whole scenario ----------------------------------------------------
-    async def run(self, count: int, interval: float) -> dict[str, int]:
-        """connect, register, publish `count` readings every `interval` s, disconnect."""
+    async def run(self, count: int, interval: float, ping: bool = False) -> dict[str, int]:
+        """connect, register, [ping], publish `count` readings every `interval` s, disconnect."""
         stats = {"sent": 0, "acked": 0, "failed": 0}
         await self.start()
         try:
             await self.connect()
             await self.register()
+            if ping:
+                await self.ping()
             for seq in range(count):
                 if seq:
                     await asyncio.sleep(interval)
@@ -199,16 +210,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=1884)
     p.add_argument("--node-id", type=int, default=100)
     p.add_argument("--local-port", type=int, default=1884)
-    p.add_argument("--qos", type=int, choices=(0, 1), default=0)
+    p.add_argument("--qos", type=int, choices=(0, 1), default=1)
     p.add_argument("--count", type=int, default=10)
     p.add_argument("--interval", type=float, default=1.0)
     p.add_argument("--timeout", type=float, default=2.0)
     p.add_argument("--attempts", type=int, default=3)
+    p.add_argument("--ping", action="store_true", help="send PINGREQ after REGISTER")
     a = p.parse_args(argv)
     cfg = SensorConfig(a.broker, a.port, a.node_id, a.local_port, a.qos,
                        timeout=a.timeout, attempts=a.attempts)
     try:
-        stats = asyncio.run(FakeSensor(cfg).run(a.count, a.interval))
+        stats = asyncio.run(FakeSensor(cfg).run(a.count, a.interval, a.ping))
     except SensorError as e:
         print(f"fake_sensor: {e}", file=sys.stderr)
         return 1

@@ -1,10 +1,14 @@
-"""MQTT-SN broker v0 (SPEC §3, §4, §3.8).
+"""MQTT-SN broker (SPEC §3, §4, §3.8).
 
-v0 scope (plan, Mon 16 Nov):
-    CONNECT -> CONNACK, REGISTER -> REGACK, PUBLISH QoS 0 -> forward to the subscriber,
-    DISCONNECT.
-Not yet (later days): QoS 1 / PUBACK / duplicates, PINGREQ / keep-alive timeout,
-export/import of the state, migration.
+Supported:
+    CONNECT -> CONNACK, REGISTER -> REGACK, DISCONNECT,
+    PUBLISH QoS 0 -> forward to the subscriber,
+    PUBLISH QoS 1 -> forward + PUBACK; duplicate MsgId (last DUP_WINDOW per client)
+                     -> PUBACK again, not forwarded twice (SPEC §3.7),
+    PINGREQ -> PINGRESP,
+    keep-alive: no message for KEEPALIVE_FACTOR x Duration -> client LOST (SPEC §3.7).
+      A LOST session stays in the state; anything but a new CONNECT is dropped.
+Not yet (later days): export/import of the state, migration.
 
 The protocol logic (Broker.handle) is pure: bytes in, list of (bytes, address) out,
 no sockets. The asyncio UDP layer at the bottom only moves datagrams.
@@ -24,12 +28,15 @@ from typing import Callable
 
 from fog.eventlog import log_event
 from fog.mqttsn import (
-    Connack, Connect, DecodeError, Disconnect, Message, Puback, Publish, Regack,
-    Register, ReturnCode, SensorData, decode, encode,
+    Connack, Connect, DecodeError, Disconnect, Message, Pingreq, Pingresp, Puback, Publish,
+    Regack, Register, ReturnCode, SensorData, decode, encode,
 )
 
 Addr = tuple[str, int]
 Send = tuple[bytes, Addr]
+
+DUP_WINDOW = 16           # SPEC §3.7 [TBD: 16]: MsgIds remembered per client
+KEEPALIVE_FACTOR = 1.5    # SPEC §3.7: client is lost after 1.5 x Duration of silence
 
 
 def wall_ms() -> int:
@@ -49,6 +56,7 @@ class ClientSession:
     last_seen_ms: int
     state: str = "ACTIVE"
     topics: dict[int, str] = field(default_factory=dict)       # TopicId -> name
+    recent_msgids: list[int] = field(default_factory=list)     # last DUP_WINDOW QoS 1 MsgIds
     stats: dict[str, int] = field(default_factory=lambda: {"rx": 0, "tx": 0})
 
 
@@ -67,8 +75,9 @@ class BrokerState:
 
 class Broker:
     def __init__(self, node: str, gw_id: int, subscriber: Addr | None,
-                 clock: Callable[[], int] = wall_ms):
+                 clock: Callable[[], int] = wall_ms, dup_window: int = DUP_WINDOW):
         self.node = node
+        self.dup_window = dup_window
         self.subscriber = subscriber
         self.clock = clock
         self.state = BrokerState(gw_id=gw_id)
@@ -105,6 +114,9 @@ class Broker:
         if client is None:
             self._log("drop", reason="not_connected", src=f"[{addr[0]}]:{addr[1]}")
             return []
+        if client.state == "LOST":
+            self._log("drop", reason="client_lost", client=client.client_id)
+            return []
         client.last_seen_ms = self.clock()
         client.stats["rx"] += 1
 
@@ -112,6 +124,8 @@ class Broker:
             return self._on_register(msg, addr, client)
         if isinstance(msg, Publish):
             return self._on_publish(msg, addr, client)
+        if isinstance(msg, Pingreq):
+            return [self._reply(Pingresp(), addr, client)]
         if isinstance(msg, Disconnect):
             return self._on_disconnect(client)
         self._log("drop", reason=f"unsupported_{msg.TYPE.name.lower()}", client=client.client_id)
@@ -152,10 +166,21 @@ class Broker:
                       topic_id=msg.topic_id)
             return [self._reply(Puback(msg.topic_id, msg.msg_id, ReturnCode.INVALID_TOPIC_ID),
                                 addr, client)]
-        if msg.flags.qos != 0:
-            self._log("drop", reason="qos1_not_yet", client=client.client_id)
+        qos = msg.flags.qos
+        if qos == 0:
+            return self._forward(client, topic, msg.data)
+        if qos != 1:
+            self._log("drop", reason="qos_not_supported", client=client.client_id, qos=qos)
             return []
-        return self._forward(client, topic, msg.data)
+        puback = self._reply(Puback(msg.topic_id, msg.msg_id), addr, client)
+        if msg.msg_id in client.recent_msgids:
+            self._log("dup", _seq_of(msg.data), client=client.client_id, msg_id=msg.msg_id,
+                      dup_flag=int(msg.flags.dup))
+            return [puback]                       # ack again, do not forward twice
+        client.recent_msgids.append(msg.msg_id)
+        del client.recent_msgids[:-self.dup_window]
+        self._changed()
+        return self._forward(client, topic, msg.data) + [puback]
 
     def _on_disconnect(self, client: ClientSession) -> list[Send]:
         self._by_addr.pop((client.addr, client.port), None)
@@ -163,12 +188,25 @@ class Broker:
         self._changed()
         return []
 
+    # -- keep-alive (SPEC §3.7) ---------------------------------------------
+    def tick(self) -> list[str]:
+        """Mark clients silent for KEEPALIVE_FACTOR x keepalive as LOST. Returns their ids."""
+        now = self.clock()
+        lost = []
+        for c in self.state.clients.values():
+            limit_ms = int(KEEPALIVE_FACTOR * c.keepalive * 1000)
+            if c.state == "ACTIVE" and c.keepalive > 0 and now - c.last_seen_ms > limit_ms:
+                c.state = "LOST"
+                lost.append(c.client_id)
+                self._log("client_lost", client=c.client_id,
+                          silent_ms=now - c.last_seen_ms, keepalive=c.keepalive)
+        if lost:
+            self._changed()
+        return lost
+
     # -- forwarding to the subscriber (SPEC §3.8) --------------------------
     def _forward(self, client: ClientSession, topic: str, data: bytes) -> list[Send]:
-        try:
-            seq: int | None = SensorData.unpack(data).seq
-        except DecodeError:
-            seq = None                            # not a sensor payload; forward anyway
+        seq = _seq_of(data)
         if self.subscriber is None:
             self._log("drop", seq, reason="no_subscriber", client=client.client_id)
             return []
@@ -176,6 +214,14 @@ class Broker:
                "data_hex": data.hex()}
         self._log("fwd", seq, client=client.client_id, topic=topic)
         return [(json.dumps(doc, separators=(",", ":")).encode(), self.subscriber)]
+
+
+def _seq_of(data: bytes) -> int | None:
+    """Measurement number of a SPEC §3.6 payload, None for other payloads."""
+    try:
+        return SensorData.unpack(data).seq
+    except DecodeError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +248,13 @@ async def serve(broker: Broker, host: str = "::", port: int = 1884) -> asyncio.D
     return transport
 
 
+async def run_ticker(broker: Broker, period_s: float = 1.0) -> None:
+    """Call broker.tick() every period_s (keep-alive supervision)."""
+    while True:
+        await asyncio.sleep(period_s)
+        broker.tick()
+
+
 async def main() -> None:
     node = os.environ.get("NODE_NAME", socket.gethostname())
     gw_id = int(os.environ.get("GW_ID", "1"))
@@ -212,7 +265,7 @@ async def main() -> None:
     await serve(broker, port=port)
     log_event("broker", node, "start", gw_id=gw_id, port=port,
               subscriber=f"[{sub[0]}]:{sub[1]}")
-    await asyncio.Event().wait()
+    await run_ticker(broker)
 
 
 if __name__ == "__main__":

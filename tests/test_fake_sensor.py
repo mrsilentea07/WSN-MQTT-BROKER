@@ -10,8 +10,8 @@ import asyncio
 import pytest
 
 from fog.mqttsn import (
-    Connack, Connect, Disconnect, Puback, Publish, Regack, Register, ReturnCode,
-    SensorData, decode, encode,
+    Connack, Connect, Disconnect, Pingreq, Pingresp, Puback, Publish, Regack, Register,
+    ReturnCode, SensorData, decode, encode,
 )
 from loadgen.fake_sensor import FakeSensor, SensorConfig, SensorError
 
@@ -35,6 +35,8 @@ class ScriptedBroker(asyncio.DatagramProtocol):
             reply = Connack(self.connack_rc)
         elif isinstance(msg, Register):
             reply = Regack(TOPIC_ID, msg.msg_id)
+        elif isinstance(msg, Pingreq):
+            reply = Pingresp()
         elif isinstance(msg, Publish) and msg.flags.qos == 1:
             if self.ignore_publishes > 0:
                 self.ignore_publishes -= 1
@@ -44,14 +46,15 @@ class ScriptedBroker(asyncio.DatagramProtocol):
             self.transport.sendto(encode(reply), addr)
 
 
-async def scenario(broker: ScriptedBroker, *, qos: int, count: int, attempts: int = 3):
+async def scenario(broker: ScriptedBroker, *, qos: int, count: int, attempts: int = 3,
+                   ping: bool = False):
     loop = asyncio.get_running_loop()
     transport, _ = await loop.create_datagram_endpoint(lambda: broker, local_addr=("::1", 0))
     port = transport.get_extra_info("sockname")[1]
     cfg = SensorConfig(broker="::1", port=port, node_id=100, local_port=0, qos=qos,
                        timeout=0.2, attempts=attempts)
     try:
-        return await FakeSensor(cfg).run(count=count, interval=0.01)
+        return await FakeSensor(cfg).run(count=count, interval=0.01, ping=ping)
     finally:
         await asyncio.sleep(0.05)          # let the final DISCONNECT arrive
         transport.close()
@@ -110,3 +113,15 @@ def test_rejected_connect_raises():
     broker = ScriptedBroker(connack_rc=ReturnCode.CONGESTION)
     with pytest.raises(SensorError, match="CONNECT rejected"):
         asyncio.run(scenario(broker, qos=0, count=1))
+
+
+def test_ping_gets_pingresp(capsys):
+    broker = ScriptedBroker()
+    asyncio.run(scenario(broker, qos=1, count=1, ping=True))
+    assert [type(m) for m in broker.received] == [Connect, Register, Pingreq, Publish, Disconnect]
+    assert " loadgen n100 pingresp - rtt_ms=" in capsys.readouterr().out
+
+
+def test_default_qos_is_1():
+    from loadgen.fake_sensor import SensorConfig
+    assert SensorConfig().qos == 1
