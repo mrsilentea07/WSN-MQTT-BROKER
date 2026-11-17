@@ -45,7 +45,8 @@ services:
       net.ipv6.conf.all.forwarding: 1   # route between tun0 (fd00::/64) and eth0 (fd01::/64)
     environment:
       COOJA_GUI: ${COOJA_GUI:-0}        # 0 = headless, simulation starts by itself
-      CSC: /home/user/wsn-mqtt/wsn/day2-border-router/day2.csc
+      CSC: ${CSC:-/home/user/wsn-mqtt/wsn/sim/m2-5sensors.csc}   # topology; day2: wsn/day2-border-router/day2.csc
+      BR_DIR: /home/user/wsn-mqtt/wsn/day2-border-router/border-router   # tunslip6 (same BR for every .csc)
       MOTE_LOG: /home/user/wsn-mqtt/logs/motes.log   # mote output (ScriptRunner in the .csc)
       # -v1 is required: at the default -v2 (and -v3, -v5+) tunslip6 treats the bytes before
       # a 0x0a as a text line and drops them, which corrupts IPv6 packets with payload
