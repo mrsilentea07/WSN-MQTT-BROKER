@@ -7,8 +7,10 @@
  *
  * WAIT_NETWORK replaces SEARCHGW: multicast does not cross the border router, the broker
  * address is configured (SPEC §3.5). Every request waits REPLY_TIMEOUT for its reply and
- * is sent up to REPLY_ATTEMPTS times. ACTIVE sends PINGREQ every PING_INTERVAL so the
- * broker's keep-alive (1.5 x KEEPALIVE_S) never expires. PUBLISH comes next (plan, Wed).
+ * is sent up to REPLY_ATTEMPTS times. ACTIVE sends one PUBLISH (SPEC §3.6 payload) every
+ * PUBLISH_INTERVAL; with QoS 1 it waits for PUBACK and retransmits with DUP=1 and the same
+ * MsgId. The PUBLISHes keep the broker's keep-alive (1.5 x KEEPALIVE_S) alive, so ACTIVE
+ * sends no PINGREQ. seq starts at 1 and is never reset, also not on reconnect (PDR).
  *
  * Log lines follow SPEC §8:  <ts_ms> sensor n<id> <event> <seq|-> key=value ...
  * (ts_ms = time since boot = simulation time in Cooja).
@@ -36,6 +38,8 @@ static char client_id[8];            /* "n<node_id>" */
 static char topic_name[16];          /* "wsn/<node_id>/data" */
 static uint16_t topic_id;
 static uint16_t next_msg_id;
+static uint32_t seq;                 /* SPEC §3.6: 1, 2, 3, ...; survives reconnects */
+static uint8_t payload[MQTTSN_SENSOR_DATA_LEN];
 
 /* the request in flight and its expected reply */
 static uint8_t tx_buf[32];
@@ -120,10 +124,21 @@ prepare_request(void)
     LOG_INFO("%lu sensor %s register - topic=%s msg_id=%u\n",
              now_ms(), client_id, topic_name, expect_msg_id);
     break;
-  default:                           /* ST_ACTIVE: keep-alive */
-    tx_len = mqttsn_build_pingreq(tx_buf, sizeof(tx_buf));
-    expect_type = MQTTSN_PINGRESP;
-    LOG_INFO("%lu sensor %s ping -\n", now_ms(), client_id);
+  default:                           /* ST_ACTIVE: one measurement */
+    seq++;
+    mqttsn_pack_sensor_data(payload, node_id, seq, (uint32_t)now_ms(),
+                            2000 + (int16_t)(random_rand() % 500));
+#if PUBLISH_QOS == 1
+    expect_msg_id = new_msg_id();
+    expect_type = MQTTSN_PUBACK;
+#else
+    expect_type = 0;                 /* QoS 0: no reply */
+#endif
+    tx_len = mqttsn_build_publish(tx_buf, sizeof(tx_buf),
+                                  PUBLISH_QOS ? MQTTSN_FLAG_QOS1 : 0,
+                                  topic_id, expect_msg_id, payload, sizeof(payload));
+    LOG_INFO("%lu sensor %s pub %lu qos=%u msg_id=%u\n",
+             now_ms(), client_id, (unsigned long)seq, PUBLISH_QOS, expect_msg_id);
     break;
   }
 }
@@ -150,9 +165,10 @@ handle_reply(void)
     topic_id = reply.topic_id;
     set_state(ST_ACTIVE);
     return 1;
-  default:
-    LOG_INFO("%lu sensor %s pingresp - rtt_ms=%lu\n", now_ms(), client_id, rtt_ms());
-    return 1;
+  default:                           /* ST_ACTIVE: PUBACK */
+    LOG_INFO("%lu sensor %s puback %lu rtt_ms=%lu rc=%u\n",
+             now_ms(), client_id, (unsigned long)seq, rtt_ms(), reply.return_code);
+    return reply.return_code == MQTTSN_RC_ACCEPTED;   /* e.g. 0x02: session lost -> reconnect */
   }
 }
 /*---------------------------------------------------------------------------*/
@@ -182,7 +198,7 @@ PROCESS_THREAD(sensor_process, ev, data)
       continue;
     }
     if(state == ST_ACTIVE) {
-      etimer_set(&timer, PING_INTERVAL);
+      etimer_set(&timer, PUBLISH_INTERVAL);
       PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));
     }
 
@@ -191,11 +207,20 @@ PROCESS_THREAD(sensor_process, ev, data)
     got_reply = 0;
     for(attempt = 1; attempt <= REPLY_ATTEMPTS; attempt++) {
       if(attempt > 1) {
-        LOG_INFO("%lu sensor %s retx - type=%s attempt=%u\n",
-                 now_ms(), client_id, mqttsn_type_name(tx_buf[1]), attempt);
+        if(tx_buf[1] == MQTTSN_PUBLISH) {
+          tx_buf[2] |= MQTTSN_FLAG_DUP;        /* same MsgId and payload (SPEC §3.4) */
+          LOG_INFO("%lu sensor %s retx %lu type=PUBLISH attempt=%u msg_id=%u\n",
+                   now_ms(), client_id, (unsigned long)seq, attempt, expect_msg_id);
+        } else {
+          LOG_INFO("%lu sensor %s retx - type=%s attempt=%u\n",
+                   now_ms(), client_id, mqttsn_type_name(tx_buf[1]), attempt);
+        }
       }
       sent_at = clock_time();
       simple_udp_sendto(&udp_conn, tx_buf, tx_len, &broker);
+      if(expect_type == 0) {
+        break;                                 /* QoS 0 PUBLISH: nothing to wait for */
+      }
       etimer_set(&timer, REPLY_TIMEOUT);
       PROCESS_WAIT_EVENT_UNTIL(got_reply || etimer_expired(&timer));
       if(got_reply) {
@@ -203,12 +228,18 @@ PROCESS_THREAD(sensor_process, ev, data)
       }
     }
 
-    if(got_reply && handle_reply()) {
+    if(expect_type == 0 || (got_reply && handle_reply())) {
       continue;
     }
-    LOG_INFO("%lu sensor %s req_fail - type=%s state=%s reason=%s\n",
-             now_ms(), client_id, mqttsn_type_name(tx_buf[1]), state_names[state],
-             got_reply ? "rejected" : "no_reply");
+    if(tx_buf[1] == MQTTSN_PUBLISH) {
+      LOG_INFO("%lu sensor %s pub_fail %lu msg_id=%u reason=%s\n",
+               now_ms(), client_id, (unsigned long)seq, expect_msg_id,
+               got_reply ? "rejected" : "no_reply");
+    } else {
+      LOG_INFO("%lu sensor %s req_fail - type=%s state=%s reason=%s\n",
+               now_ms(), client_id, mqttsn_type_name(tx_buf[1]), state_names[state],
+               got_reply ? "rejected" : "no_reply");
+    }
     set_state(ST_WAIT_NETWORK);
     etimer_set(&timer, RETRY_BACKOFF);
     PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));

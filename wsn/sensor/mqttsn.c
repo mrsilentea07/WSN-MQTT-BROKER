@@ -8,6 +8,13 @@ put16(uint8_t *p, uint16_t v)
   p[1] = v & 0xff;
 }
 
+static void
+put32(uint8_t *p, uint32_t v)
+{
+  put16(&p[0], v >> 16);
+  put16(&p[2], v & 0xffff);
+}
+
 static uint16_t
 get16(const uint8_t *p)
 {
@@ -48,6 +55,34 @@ mqttsn_build_register(uint8_t *buf, uint16_t size, uint16_t msg_id, const char *
   put16(&buf[4], msg_id);
   memcpy(&buf[6], topic_name, n);
   return len;
+}
+/*---------------------------------------------------------------------------*/
+/* PUBLISH: Len | 0C | Flags | TopicId(2) | MsgId(2) | Data */
+uint16_t
+mqttsn_build_publish(uint8_t *buf, uint16_t size, uint8_t flags, uint16_t topic_id,
+                     uint16_t msg_id, const uint8_t *data, uint16_t data_len)
+{
+  uint16_t len = 7 + data_len;
+  if(len > size || len > 255) {
+    return 0;
+  }
+  buf[0] = len;
+  buf[1] = MQTTSN_PUBLISH;
+  buf[2] = flags;
+  put16(&buf[3], topic_id);
+  put16(&buf[5], msg_id);
+  memcpy(&buf[7], data, data_len);
+  return len;
+}
+
+void
+mqttsn_pack_sensor_data(uint8_t *buf, uint16_t node_id, uint32_t seq,
+                        uint32_t ts_ms, int16_t value)
+{
+  put16(&buf[0], node_id);
+  put32(&buf[2], seq);
+  put32(&buf[6], ts_ms);
+  put16(&buf[10], (uint16_t)value);        /* two's complement, as Python ">h" */
 }
 /*---------------------------------------------------------------------------*/
 static uint16_t

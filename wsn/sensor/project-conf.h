@@ -12,4 +12,7 @@
 #define REPLY_ATTEMPTS       3                              /* SPEC §3.4 [TBD: 3] */
 #define RETRY_BACKOFF        (10 * CLOCK_SECOND)            /* after a failed exchange */
 
+#define PUBLISH_INTERVAL     (10 * CLOCK_SECOND)            /* SPEC §3.6 [TBD: 10 s] */
+#define PUBLISH_QOS          1                              /* SPEC §3.6 default; 0 or 1 */
+
 #endif /* PROJECT_CONF_H_ */
