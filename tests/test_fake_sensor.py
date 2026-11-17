@@ -73,7 +73,7 @@ def test_qos0_message_sequence():
     pubs = broker.received[2:5]
     assert all(p.topic_id == TOPIC_ID and p.msg_id == 0 and p.flags.qos == 0 for p in pubs)
     readings = [SensorData.unpack(p.data) for p in pubs]
-    assert [r.seq for r in readings] == [0, 1, 2]
+    assert [r.seq for r in readings] == [1, 2, 3]
     assert all(r.node_id == 100 for r in readings)
     assert stats == {"sent": 3, "acked": 0, "failed": 0}
 
@@ -98,7 +98,7 @@ def test_qos1_retransmits_with_dup_and_same_msg_id(capsys):
     assert pubs[0].msg_id == pubs[1].msg_id
     assert pubs[0].data == pubs[1].data
     assert stats == {"sent": 1, "acked": 1, "failed": 0}
-    assert " loadgen n100 retx 0 attempt=2" in capsys.readouterr().out
+    assert " loadgen n100 retx 1 attempt=2" in capsys.readouterr().out
 
 
 def test_qos1_gives_up_after_all_attempts(capsys):
@@ -106,7 +106,7 @@ def test_qos1_gives_up_after_all_attempts(capsys):
     stats = asyncio.run(scenario(broker, qos=1, count=1, attempts=3))
     assert len([m for m in broker.received if isinstance(m, Publish)]) == 3
     assert stats == {"sent": 1, "acked": 0, "failed": 1}
-    assert " loadgen n100 pub_fail 0 " in capsys.readouterr().out
+    assert " loadgen n100 pub_fail 1 " in capsys.readouterr().out
 
 
 def test_rejected_connect_raises():

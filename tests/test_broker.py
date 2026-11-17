@@ -300,7 +300,7 @@ async def end_to_end(count: int, qos: int = 0):
 def test_fake_sensor_through_broker_to_subscriber():
     stats, docs, broker = asyncio.run(end_to_end(5))
     assert stats == {"sent": 5, "acked": 0, "failed": 0}
-    assert [SensorData.unpack(bytes.fromhex(d["data_hex"])).seq for d in docs] == [0, 1, 2, 3, 4]
+    assert [SensorData.unpack(bytes.fromhex(d["data_hex"])).seq for d in docs] == [1, 2, 3, 4, 5]
     assert {(d["via"], d["client"], d["topic"]) for d in docs} == {("fog-a", "n100", "wsn/100/data")}
     assert broker.state.clients == {}          # the sensor disconnected at the end
 

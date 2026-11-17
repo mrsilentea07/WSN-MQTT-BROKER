@@ -189,8 +189,8 @@ class FakeSensor:
             await self.register()
             if ping:
                 await self.ping()
-            for seq in range(count):
-                if seq:
+            for seq in range(1, count + 1):            # SPEC §3.6: seq starts at 1
+                if seq > 1:
                     await asyncio.sleep(interval)
                 stats["sent"] += 1
                 try:
