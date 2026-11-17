@@ -9,8 +9,7 @@ x-python-node: &python-node
   build:
     context: .
     dockerfile: python-base.Dockerfile
-  # Placeholder for services without their own program yet (subscriber).
-  command: ["sleep", "infinity"]
+  command: ["sleep", "infinity"]   # default; each service sets its own program
   init: true
   volumes:
     - ..:/app:ro          # repo code (fog/, loadgen/, ...); read-only, no rebuild per change
@@ -98,6 +97,11 @@ services:
     <<: *python-node
     container_name: subscriber
     hostname: subscriber
+    command: ["python", "-m", "subscriber.subscriber"]   # logger on UDP 1885 (SPEC §3.8)
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"        # log file owned by you, not root
+    volumes:
+      - ..:/app:ro
+      - ../logs:/app/logs                                # writable: logs/subscriber.log
     networks:
       wsnfog:
         ipv6_address: fd01::30
