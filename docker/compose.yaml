@@ -79,6 +79,10 @@ services:
     environment:
       <<: *python-env
       GW_ID: "1"
+      SNAPSHOT_FILE: ${SNAPSHOT_FILE-/state/broker.json}   # survives restarts (#D10); "" = off
+    volumes:
+      - ..:/app:ro
+      - fog-a-state:/state
     networks:
       wsnfog:
         ipv6_address: fd01::10
@@ -90,6 +94,10 @@ services:
     environment:
       <<: *python-env
       GW_ID: "2"
+      SNAPSHOT_FILE: ${SNAPSHOT_FILE-/state/broker.json}   # survives restarts (#D10); "" = off
+    volumes:
+      - ..:/app:ro
+      - fog-b-state:/state
     networks:
       wsnfog:
         ipv6_address: fd01::11
@@ -120,3 +128,7 @@ networks:
 volumes:
   cooja-gradle:
     name: cooja-gradle   # same volume run-cooja.sh uses, keeps the Gradle cache
+  fog-a-state:
+    name: fog-a-state    # broker snapshot of fog-a (fog/persist.py)
+  fog-b-state:
+    name: fog-b-state

@@ -8,12 +8,14 @@ Supported:
     PINGREQ -> PINGRESP,
     keep-alive: no message for KEEPALIVE_FACTOR x Duration -> client LOST (SPEC §3.7).
       A LOST session stays in the state; anything but a new CONNECT is dropped.
-Not yet (later days): export/import of the state, migration.
+State snapshot: export_state/import_state (SPEC §4, #D9); kept on disk across restarts
+when SNAPSHOT_FILE is set (fog/persist.py, #D10). Not yet: migration.
 
 The protocol logic (Broker.handle) is pure: bytes in, list of (bytes, address) out,
 no sockets. The asyncio UDP layer at the bottom only moves datagrams.
 
-    python -m fog.broker          # env: NODE_NAME, GW_ID, LISTEN_PORT, SUBSCRIBER_ADDR, SUBSCRIBER_PORT
+    python -m fog.broker          # env: NODE_NAME, GW_ID, LISTEN_PORT, SUBSCRIBER_ADDR, SUBSCRIBER_PORT,
+                                  #      SNAPSHOT_FILE (empty = off), SNAPSHOT_MAX_AGE_S
 """
 
 from __future__ import annotations
@@ -21,12 +23,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import socket
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from fog.eventlog import log_event
+from fog.persist import MAX_AGE_S, SnapshotFile
 from fog.mqttsn import (
     Connack, Connect, DecodeError, Disconnect, Message, Pingreq, Pingresp, Puback, Publish,
     Regack, Register, ReturnCode, SensorData, decode, encode,
@@ -195,6 +199,12 @@ class Broker:
         self._by_addr = {(c.addr, c.port): cid for cid, c in state.clients.items()}
         self._log("state_import", version=state.version, clients=len(state.clients))
 
+    def touch_all(self) -> None:
+        """Give every client a fresh keep-alive window (after this broker was down)."""
+        now = self.clock()
+        for c in self.state.clients.values():
+            c.last_seen_ms = now
+
     # -- message handlers --------------------------------------------------
     def _on_connect(self, msg: Connect, addr: Addr) -> list[Send]:
         old = self.state.clients.get(msg.client_id)
@@ -308,11 +318,14 @@ async def serve(broker: Broker, host: str = "::", port: int = 1884) -> asyncio.D
     return transport
 
 
-async def run_ticker(broker: Broker, period_s: float = 1.0) -> None:
-    """Call broker.tick() every period_s (keep-alive supervision)."""
+async def run_ticker(broker: Broker, period_s: float = 1.0,
+                     on_tick: Callable[[], object] | None = None) -> None:
+    """Call broker.tick() (keep-alive supervision) and then on_tick() every period_s."""
     while True:
         await asyncio.sleep(period_s)
         broker.tick()
+        if on_tick is not None:
+            on_tick()
 
 
 async def main() -> None:
@@ -321,11 +334,28 @@ async def main() -> None:
     port = int(os.environ.get("LISTEN_PORT", "1884"))
     sub = (os.environ.get("SUBSCRIBER_ADDR", "fd01::30"),
            int(os.environ.get("SUBSCRIBER_PORT", "1885")))
+    snap_path = os.environ.get("SNAPSHOT_FILE", "")
     broker = Broker(node, gw_id, sub)
+    snap = None
+    if snap_path:
+        snap = SnapshotFile(broker, snap_path,
+                            float(os.environ.get("SNAPSHOT_MAX_AGE_S", MAX_AGE_S)))
+        snap.restore()
     await serve(broker, port=port)
     log_event("broker", node, "start", gw_id=gw_id, port=port,
-              subscriber=f"[{sub[0]}]:{sub[1]}")
-    await run_ticker(broker)
+              subscriber=f"[{sub[0]}]:{sub[1]}", snapshot=snap_path or "-")
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):    # docker stop sends SIGTERM
+        loop.add_signal_handler(sig, stop.set)
+    ticker = asyncio.create_task(
+        run_ticker(broker, on_tick=snap.save_if_due if snap else None))
+    await stop.wait()
+    ticker.cancel()
+    if snap:
+        snap.save_if_due(force=True)
+    log_event("broker", node, "stop")
 
 
 if __name__ == "__main__":
