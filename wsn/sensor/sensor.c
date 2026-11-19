@@ -14,11 +14,18 @@
  *
  * Log lines follow SPEC §8:  <ts_ms> sensor n<id> <event> <seq|-> key=value ...
  * (ts_ms = time since boot = simulation time in Cooja).
+ *
+ * stats_process logs every STATS_INTERVAL two lines with totals since boot: `energest`
+ * (CPU/LPM/TX/RX time in ms) and `stats` (MQTT-SN datagrams/bytes and IPv6 packets).
+ * On Cooja motes CPU is always on (LPM = 0) and the CSMA radio always listens, so only
+ * TX time and the counters tell nodes apart.
  */
 #include "contiki.h"
 #include "net/ipv6/simple-udp.h"
 #include "net/ipv6/uiplib.h"
 #include "net/routing/routing.h"
+#include "net/ipv6/uip.h"
+#include "sys/energest.h"
 #include "sys/node-id.h"
 #include "random.h"
 #include "mqttsn.h"
@@ -50,8 +57,12 @@ static uint8_t got_reply;
 static struct mqttsn_msg reply;
 static clock_time_t sent_at;
 
+/* MQTT-SN traffic of this client, totals since boot (SPEC §8 `stats`) */
+static uint32_t msg_tx, msg_rx, bytes_tx, bytes_rx;
+
 PROCESS(sensor_process, "MQTT-SN sensor");
-AUTOSTART_PROCESSES(&sensor_process);
+PROCESS(stats_process, "Energy and traffic stats");
+AUTOSTART_PROCESSES(&sensor_process, &stats_process);
 /*---------------------------------------------------------------------------*/
 static unsigned long
 now_ms(void)
@@ -89,6 +100,8 @@ udp_rx_callback(struct simple_udp_connection *c,
   static struct mqttsn_msg msg;
   const char *err = mqttsn_parse(data, datalen, &msg);
 
+  msg_rx++;
+  bytes_rx += datalen;
   if(err != NULL) {
     LOG_INFO("%lu sensor %s drop - reason=%s len=%u\n", now_ms(), client_id, err, datalen);
     return;
@@ -218,6 +231,8 @@ PROCESS_THREAD(sensor_process, ev, data)
       }
       sent_at = clock_time();
       simple_udp_sendto(&udp_conn, tx_buf, tx_len, &broker);
+      msg_tx++;
+      bytes_tx += tx_len;
       if(expect_type == 0) {
         break;                                 /* QoS 0 PUBLISH: nothing to wait for */
       }
@@ -243,6 +258,38 @@ PROCESS_THREAD(sensor_process, ev, data)
     set_state(ST_WAIT_NETWORK);
     etimer_set(&timer, RETRY_BACKOFF);
     PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));
+  }
+
+  PROCESS_END();
+}
+/*---------------------------------------------------------------------------*/
+static unsigned long
+energest_ms(energest_type_t type)
+{
+  return (unsigned long)(energest_type_time(type) * 1000 / ENERGEST_SECOND);
+}
+
+PROCESS_THREAD(stats_process, ev, data)
+{
+  static struct etimer timer;
+
+  PROCESS_BEGIN();
+
+  etimer_set(&timer, STATS_INTERVAL);
+  while(1) {
+    PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));
+    etimer_reset(&timer);                      /* fixed period, no drift */
+    energest_flush();
+    LOG_INFO("%lu sensor %s energest - cpu=%lu lpm=%lu tx=%lu rx=%lu\n",
+             now_ms(), client_id, energest_ms(ENERGEST_TYPE_CPU),
+             energest_ms(ENERGEST_TYPE_LPM), energest_ms(ENERGEST_TYPE_TRANSMIT),
+             energest_ms(ENERGEST_TYPE_LISTEN));
+    LOG_INFO("%lu sensor %s stats - msg_tx=%lu msg_rx=%lu bytes_tx=%lu bytes_rx=%lu "
+             "ip_sent=%lu ip_recv=%lu ip_fwd=%lu\n",
+             now_ms(), client_id, (unsigned long)msg_tx, (unsigned long)msg_rx,
+             (unsigned long)bytes_tx, (unsigned long)bytes_rx,
+             (unsigned long)uip_stat.ip.sent, (unsigned long)uip_stat.ip.recv,
+             (unsigned long)uip_stat.ip.forwarded);
   }
 
   PROCESS_END();

@@ -313,12 +313,14 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 
 | component | events |
 |---|---|
-| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover gw=`, `energest cpu= lpm= tx= rx=` |
+| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover gw=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
 | broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd` |
 | agent | `mig_start`, `mig_phase phase=`, `mig_done downtime_ms= size_bytes=`, `mig_abort reason=` |
 | controller | `sample node= load=`, `decide src= dst=`, `cooldown` |
 | subscriber | `recv node= seq= via=` |
 | runner | `sync sim_ms= wall_ms=`, `run_start`, `load_start`, `run_end` |
+
+Τα `energest` και `stats` γράφονται κάθε `STATS_INTERVAL` (60 s) με **αθροιστικές τιμές από την εκκίνηση**: χρόνοι σε ms, `msg_*`/`bytes_*` = datagrams MQTT-SN του client, `ip_*` = πακέτα IPv6 (`uip_stat`, `ip_fwd` = προωθημένα για άλλους κόμβους). Στα Cooja motes το CPU είναι πάντα ενεργό (`lpm=0`) και ο ασύρματος (CSMA) ακούει συνεχώς, οπότε για την ενέργεια συγκρίνουμε `tx` και τους μετρητές.
 
 Ο συγχρονισμός ρολογιών γίνεται μέσω του `runner sync` (γεγονός στην αρχή κάθε run, που τυπώνει μαζί sim και wall time).
 

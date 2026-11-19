@@ -15,4 +15,9 @@
 #define PUBLISH_INTERVAL     (10 * CLOCK_SECOND)            /* SPEC §3.6 [TBD: 10 s] */
 #define PUBLISH_QOS          1                              /* SPEC §3.6 default; 0 or 1 */
 
+/* Energy and traffic counters (SPEC §8 `energest`, `stats`; §9 energy) */
+#define STATS_INTERVAL       (60 * CLOCK_SECOND)            /* period of the two log lines */
+#define ENERGEST_CONF_ON     1
+#define UIP_CONF_STATISTICS  1                              /* uip_stat.ip.sent/recv/forwarded */
+
 #endif /* PROJECT_CONF_H_ */
