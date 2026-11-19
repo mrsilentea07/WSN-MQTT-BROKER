@@ -44,7 +44,7 @@ def wall_ms() -> int:
 
 
 # ---------------------------------------------------------------------------
-# State (subset of SPEC §4; export/import comes later)
+# State (SPEC §4) and its JSON-ready snapshot
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -67,6 +67,49 @@ class BrokerState:
     next_topic_id: int = 1
     topics: dict[str, int] = field(default_factory=dict)       # name -> TopicId (global)
     clients: dict[str, ClientSession] = field(default_factory=dict)
+
+    def to_dict(self, client_ids: list[str] | None = None) -> dict:
+        """SPEC §4 snapshot. client_ids=None -> all clients (full)."""
+        ids = list(self.clients) if client_ids is None else client_ids
+        return {
+            "version": self.version,
+            "gw_id": self.gw_id,
+            "next_topic_id": self.next_topic_id,
+            "topics": dict(self.topics),
+            "clients": {cid: _session_to_dict(self.clients[cid]) for cid in ids},
+            "outbound_queue": [],          # forwarding is immediate for now (SPEC §4)
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "BrokerState":
+        return cls(
+            gw_id=d["gw_id"],
+            version=d["version"],
+            next_topic_id=d["next_topic_id"],
+            topics={name: int(tid) for name, tid in d["topics"].items()},
+            clients={cid: _session_from_dict(cid, s) for cid, s in d["clients"].items()},
+        )
+
+
+def _session_to_dict(c: ClientSession) -> dict:
+    return {
+        "addr": c.addr, "port": c.port, "keepalive": c.keepalive,
+        "last_seen_ms": c.last_seen_ms, "state": c.state,
+        "topics": {str(tid): name for tid, name in c.topics.items()},  # JSON keys = str
+        "recent_msgids": list(c.recent_msgids),
+        "inflight_out": [],                # broker never PUBLISHes to clients
+        "stats": dict(c.stats),
+    }
+
+
+def _session_from_dict(cid: str, s: dict) -> ClientSession:
+    return ClientSession(
+        client_id=cid, addr=s["addr"], port=s["port"], keepalive=s["keepalive"],
+        last_seen_ms=s["last_seen_ms"], state=s["state"],
+        topics={int(tid): name for tid, name in s["topics"].items()},  # back to int
+        recent_msgids=list(s["recent_msgids"]),
+        stats=dict(s["stats"]),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +177,23 @@ class Broker:
     def _client_at(self, addr: Addr) -> ClientSession | None:
         cid = self._by_addr.get(addr)
         return self.state.clients.get(cid) if cid is not None else None
+
+    # -- snapshot (SPEC §4) -------------------------------------------------
+    def export_state(self, client_ids: list[str] | None = None) -> dict:
+        unknown = set(client_ids or []) - set(self.state.clients)
+        if unknown:
+            raise KeyError(f"unknown clients: {sorted(unknown)}")
+        snap = self.state.to_dict(client_ids)
+        self._log("state_export", version=snap["version"], clients=len(snap["clients"]))
+        return snap
+
+    def import_state(self, snap: dict) -> None:
+        """Replace the whole state with `snap` (option α; merge comes with M3/M4)."""
+        state = BrokerState.from_dict(snap)
+        state.gw_id = self.state.gw_id     # gw_id belongs to this node, not to the state
+        self.state = state
+        self._by_addr = {(c.addr, c.port): cid for cid, c in state.clients.items()}
+        self._log("state_import", version=state.version, clients=len(state.clients))
 
     # -- message handlers --------------------------------------------------
     def _on_connect(self, msg: Connect, addr: Addr) -> list[Send]:

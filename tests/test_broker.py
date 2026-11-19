@@ -7,6 +7,8 @@
 import asyncio
 import json
 
+import pytest
+
 from fog.broker import DUP_WINDOW, Broker, serve
 from fog.mqttsn import (
     Connack, Connect, Disconnect, Flags, Pingreq, Pingresp, Puback, Publish, Regack,
@@ -267,6 +269,89 @@ def test_stats_and_last_seen():
     s = b.state.clients["n2"]
     assert s.last_seen_ms == 5000
     assert s.stats == {"rx": 3, "tx": 2}       # rx: CONNECT, REGISTER, PUBLISH; tx: CONNACK, REGACK
+
+
+# --- snapshot export/import (SPEC §4) --------------------------------------
+
+def busy_broker() -> Broker:
+    """n2 and n3 connected, registered, n2 has sent two QoS 1 PUBLISHes."""
+    b = make_broker()
+    t2 = connect_and_register(b, S2, "n2", "wsn/2/data")
+    connect_and_register(b, S3, "n3", "wsn/3/data")
+    for mid in (101, 102):
+        send(b, Publish(t2, mid, payload(2, mid)), S2)
+    return b
+
+
+def test_export_import_round_trip():                       # SPEC: import(export(s)) == s
+    a = busy_broker()
+    snap = a.export_state()
+    b = make_broker()
+    b.import_state(snap)
+    assert b.state == a.state
+    assert b.export_state() == snap
+
+
+def test_snapshot_survives_json():                          # int keys -> "1" -> int again
+    a = busy_broker()
+    text = json.dumps(a.export_state())
+    b = make_broker()
+    b.import_state(json.loads(text))
+    assert b.state == a.state
+    assert b.state.clients["n2"].topics == {1: "wsn/2/data"}
+
+
+def test_snapshot_format_matches_spec():
+    snap = busy_broker().export_state()
+    assert set(snap) == {"version", "gw_id", "next_topic_id", "topics", "clients",
+                         "outbound_queue"}
+    assert set(snap["clients"]["n2"]) == {"addr", "port", "keepalive", "last_seen_ms",
+                                          "state", "topics", "recent_msgids",
+                                          "inflight_out", "stats"}
+    assert snap["clients"]["n2"]["recent_msgids"] == [101, 102]
+
+
+def test_export_selected_clients_only():                    # partial
+    snap = busy_broker().export_state(["n3"])
+    assert list(snap["clients"]) == ["n3"]
+    assert snap["topics"] == {"wsn/2/data": 1, "wsn/3/data": 2}   # global map goes whole
+
+
+def test_export_unknown_client_raises():
+    with pytest.raises(KeyError):
+        busy_broker().export_state(["n9"])
+
+
+def test_imported_client_publishes_without_connect_or_register():
+    b = Broker("fog-b", 2, SUB, clock=lambda: 2000)
+    b.import_state(busy_broker().export_state())
+    replies, fwds = send(b, Publish(1, 103, payload(2, 103)), S2)
+    assert replies == [Puback(1, 103)]
+    assert fwds[0]["via"] == "fog-b" and fwds[0]["client"] == "n2"
+
+
+def test_imported_broker_still_detects_duplicates():
+    b = make_broker()
+    b.import_state(busy_broker().export_state())
+    replies, fwds = send(b, Publish(1, 102, payload(2, 102), Flags(qos=1, dup=True)), S2)
+    assert replies == [Puback(1, 102)] and fwds == []
+
+
+def test_import_keeps_own_gw_id_and_replaces_old_clients():
+    s4 = ("fd00::204:4:4:4", 1884)
+    b = Broker("fog-b", 2, SUB, clock=lambda: 2000)
+    connect_and_register(b, s4, "n4", "wsn/4/data")
+    b.import_state(busy_broker().export_state())
+    assert b.state.gw_id == 2
+    assert set(b.state.clients) == {"n2", "n3"}             # option α: n4 is gone
+    assert send(b, Pingreq(), s4) == ([], [])               # n4 is now not_connected
+
+
+def test_export_and_import_are_logged(capsys):
+    a = busy_broker()
+    make_broker().import_state(a.export_state())
+    out = capsys.readouterr().out
+    assert "state_export" in out and "state_import" in out
 
 
 # --- end to end over UDP ---------------------------------------------------

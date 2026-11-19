@@ -50,6 +50,19 @@ border router (`\r…`) τυπώνονται κανονικά.
 μηνύματα 2 bytes (παραβιάζει την προδιαγραφή MQTT-SN).
 **Πώς βρέθηκε:** hex dump του tunslip6 (`TUNSLIP6_FLAGS=-v5`) στο πρώτο PINGREQ του `wsn/sensor`.
 
+### #D9 · 2026-11-19 · Snapshot κατάστασης broker: export με λίστα clients, import με αντικατάσταση
+**Τι:** `Broker.export_state(client_ids=None)` δίνει dict στη μορφή της SPEC §4. Χωρίς λίστα παίρνει
+όλους τους clients (full), με λίστα παίρνει μόνο αυτούς (partial), και άγνωστο id δίνει `KeyError`.
+Ο global πίνακας `topics` εξάγεται πάντα ολόκληρος. Το `Broker.import_state(snap)` **αντικαθιστά**
+όλη την κατάσταση και ξαναχτίζει τον πίνακα διεύθυνση → client. Ο broker που κάνει import κρατά το
+**δικό του** `gw_id`, και η `version` παίρνεται από το snapshot, ώστε `import(export(s)) == s`.
+Τα `inflight_out` και `outbound_queue` εξάγονται άδεια: ο broker δεν στέλνει PUBLISH στους clients
+και η προώθηση στον subscriber γίνεται αμέσως (χωρίς ουρά, μέχρι την τεχνητή καθυστέρηση).
+**Γιατί:** η αντικατάσταση αρκεί για επανεκκίνηση από snapshot και για full migration προς άδειο
+broker. Το `gw_id` ανήκει στον κόμβο (fog-a=1, fog-b=2), όχι στα δεδομένα.
+**Ανοιχτό:** συγχώνευση σε broker που έχει ήδη clients (πιθανή σύγκρουση TopicId και `version`
+για το DELTA). Αποφασίζεται στο M3/M4, μαζί με το full ή partial migration.
+
 ---
 
 ## Ανοιχτά [TBD] από τη SPEC v1
