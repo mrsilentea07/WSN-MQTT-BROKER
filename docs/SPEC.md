@@ -293,16 +293,33 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 
 ## 6. Agent: metrics και εντολές (HTTP, TCP 8000)
 
+Ο agent τρέχει μέσα στη διεργασία του broker (ίδιο asyncio loop, `fog/agent.py`), HTTP/1.1 με JSON.
+
 | Endpoint | Μέθοδος | Απάντηση |
 |---|---|---|
-| `/metrics` | GET | `{"cpu_pct", "mem_mb", "clients", "queue_len", "rx_rate", "proc_latency_ms_p50", "proc_latency_ms_p95", "state"}` |
+| `/metrics` | GET | `{"cpu_pct", "mem_mb", "clients", "queue_len", "rx_rate", "proc_latency_ms_p50", "proc_latency_ms_p95", "state"}` + `busy_pct`, `processed`, `dropped`, `clients_total`, `queue_max`, `proc_cost_ms`, `cpu_limit_cores`, `node`, `ts_ms`, `version` |
+| `/config` | GET / POST | `{"proc_cost_ms": x}`: τεχνητό κόστος ανά datagram (0–1000 ms, #D13) |
 | `/migrate` | POST | βλ. §5.2 · επιστρέφει `{"accepted": bool}` |
-| `/health` | GET | `200 OK` |
+| `/health` | GET | `200 {"ok": true}` |
+
+Ορισμοί (#D13):
+- `cpu_pct`: CPU του **container** (cgroup v2 `cpu.stat`) στο τελευταίο δευτερόλεπτο, % του ορίου
+  `cpus` του compose (fog: 1.0 core). Μετρά και φόρτο άλλων διεργασιών του container (π.χ. stress).
+- `busy_pct`: % του τελευταίου δευτερολέπτου που ο worker του broker επεξεργαζόταν datagrams.
+- `mem_mb`: cgroup `memory.current`.
+- `clients`: sessions σε ACTIVE (`clients_total` μαζί με LOST).
+- `queue_len`: datagrams που περιμένουν τον worker (όριο `QUEUE_MAX` = 1000· πάνω από αυτό drop
+  `reason=queue_full`, μετρά στο `dropped`).
+- `rx_rate`: datagrams/s στα τελευταία 5 s.
+- `proc_latency_ms_p50/p95`: λήψη datagram → αποστολή απαντήσεων, **μαζί** με την αναμονή στην ουρά,
+  στα τελευταία 5 s.
+- Οι τιμές CPU/busy ανανεώνονται μία φορά το δευτερόλεπτο από τον ticker του broker, άρα δεν
+  εξαρτώνται από το πόσο συχνά ρωτά ο controller.
 
 ## 7. Controller
 
 - Δειγματοληψία `/metrics` κάθε **1 s**.
-- Μετρική φόρτου **[TBD]**: `cpu_pct` (εναλλακτικά `proc_latency_ms_p95`).
+- Μετρική φόρτου **[TBD]**: `cpu_pct` (εναλλακτικά `busy_pct` ή `proc_latency_ms_p95`, #D13).
 - Απόφαση: migration αν ο φόρτος > **HIGH = 70** για **N = 3** συνεχόμενα δείγματα και υπάρχει
   προορισμός με φόρτο < **LOW = 40**.
 - Cooldown **30 s** μετά από κάθε migration (για τον ίδιο κόμβο και συνολικά), ώστε να μη γίνεται ping-pong.

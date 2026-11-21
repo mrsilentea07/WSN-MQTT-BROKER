@@ -11,11 +11,18 @@ Supported:
 State snapshot: export_state/import_state (SPEC §4, #D9); kept on disk across restarts
 when SNAPSHOT_FILE is set (fog/persist.py, #D10). Not yet: migration.
 
+Load (SPEC §6, #D13): received datagrams wait in a bounded queue (QUEUE_MAX, full -> drop
+reason=queue_full) and one worker processes them in order. Each datagram costs PROC_COST_MS of
+CPU (busy loop, default 0 = off), so the work grows with the message rate and a broker can
+really saturate: queue, latency and CPU rise together. /metrics, /health and /config
+(change PROC_COST_MS at run time) are served on HTTP port AGENT_PORT (fog/agent.py).
+
 The protocol logic (Broker.handle) is pure: bytes in, list of (bytes, address) out,
 no sockets. The asyncio UDP layer at the bottom only moves datagrams.
 
     python -m fog.broker          # env: NODE_NAME, GW_ID, LISTEN_PORT, SUBSCRIBER_ADDR, SUBSCRIBER_PORT,
-                                  #      SNAPSHOT_FILE (empty = off), SNAPSHOT_MAX_AGE_S
+                                  #      SNAPSHOT_FILE (empty = off), SNAPSHOT_MAX_AGE_S,
+                                  #      AGENT_PORT (0 = off), PROC_COST_MS, QUEUE_MAX
 """
 
 from __future__ import annotations
@@ -29,7 +36,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from fog.agent import Routes, serve_http
 from fog.eventlog import log_event
+from fog.metrics import Metrics
 from fog.persist import MAX_AGE_S, SnapshotFile
 from fog.mqttsn import (
     Connack, Connect, DecodeError, Disconnect, GwInfo, Message, Pingreq, Pingresp, Puback,
@@ -44,6 +53,8 @@ KEEPALIVE_FACTOR = 1.5    # SPEC §3.7: client is lost after 1.5 x Duration of s
 ANNOUNCE_TRIES = 5        # #D11: GWINFO sends per client until it shows up here
 ANNOUNCE_RETRY_MS = 2000  # #D11: time between two GWINFO to the same client
 ANNOUNCE_GAP_S = 0.05     # #D11: pacing between GWINFO to different clients (asyncio layer)
+QUEUE_MAX = 1000          # #D13: datagrams waiting for the worker; more -> drop queue_full
+AGENT_PORT = 8000         # SPEC §2, §6: HTTP metrics/commands
 
 
 def wall_ms() -> int:
@@ -347,24 +358,96 @@ def _seq_of(data: bytes) -> int | None:
 # asyncio UDP layer
 # ---------------------------------------------------------------------------
 
+def burn(ms: float) -> None:
+    """Keep the CPU busy for `ms` (artificial processing cost, #D13)."""
+    if ms <= 0:
+        return
+    end = time.perf_counter() + ms / 1000
+    while time.perf_counter() < end:
+        pass
+
+
 class BrokerProtocol(asyncio.DatagramProtocol):
-    def __init__(self, broker: Broker):
+    """UDP in -> bounded queue -> one worker: Broker.handle + PROC_COST_MS -> UDP out (#D13)."""
+
+    def __init__(self, broker: Broker, metrics: Metrics | None = None,
+                 proc_cost_ms: float = 0.0, queue_max: int = QUEUE_MAX):
         self.broker = broker
+        self.metrics = metrics if metrics is not None else Metrics()
+        self.proc_cost_ms = proc_cost_ms
+        self.queue: asyncio.Queue[tuple[bytes, tuple, float]] = asyncio.Queue(maxsize=queue_max)
         self.transport: asyncio.DatagramTransport | None = None
+        self.worker: asyncio.Task | None = None
 
     def connection_made(self, transport):
         self.transport = transport
+        self.worker = asyncio.get_running_loop().create_task(self._work())
+
+    def connection_lost(self, exc):
+        if self.worker is not None:
+            self.worker.cancel()
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:
-        for out, dst in self.broker.handle(data, addr):
-            self.transport.sendto(out, dst)
+        self.metrics.on_rx()
+        try:
+            self.queue.put_nowait((data, addr, time.perf_counter()))
+        except asyncio.QueueFull:
+            self.metrics.on_drop()
+            self.broker._log("drop", reason="queue_full", src=f"[{addr[0]}]:{addr[1]}",
+                             queue=self.queue.qsize())
+
+    async def _work(self) -> None:
+        while True:
+            data, addr, t_rx = await self.queue.get()
+            t0 = time.perf_counter()
+            burn(self.proc_cost_ms)
+            for out, dst in self.broker.handle(data, addr):
+                self.transport.sendto(out, dst)
+            t1 = time.perf_counter()
+            self.metrics.on_processed(latency_ms=(t1 - t_rx) * 1000, busy_s=t1 - t0)
+            await asyncio.sleep(0)               # let HTTP and the ticker run between datagrams
 
 
-async def serve(broker: Broker, host: str = "::", port: int = 1884) -> asyncio.DatagramTransport:
+async def serve(broker: Broker, host: str = "::", port: int = 1884, *,
+                metrics: Metrics | None = None, proc_cost_ms: float = 0.0,
+                queue_max: int = QUEUE_MAX) -> tuple[asyncio.DatagramTransport, BrokerProtocol]:
     loop = asyncio.get_running_loop()
-    transport, _ = await loop.create_datagram_endpoint(
-        lambda: BrokerProtocol(broker), local_addr=(host, port), family=socket.AF_INET6)
-    return transport
+    transport, proto = await loop.create_datagram_endpoint(
+        lambda: BrokerProtocol(broker, metrics, proc_cost_ms, queue_max),
+        local_addr=(host, port), family=socket.AF_INET6)
+    return transport, proto
+
+
+def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str]) -> Routes:
+    """HTTP routes of the agent (SPEC §6)."""
+
+    def metrics(_body: dict | None) -> tuple[int, dict]:
+        clients = broker.state.clients.values()
+        return 200, proto.metrics.snapshot(
+            node=broker.node, ts_ms=wall_ms(), state=state(),
+            clients=sum(1 for c in clients if c.state == "ACTIVE"),
+            clients_total=len(broker.state.clients),
+            queue_len=proto.queue.qsize(), queue_max=proto.queue.maxsize,
+            proc_cost_ms=proto.proc_cost_ms, version=broker.state.version)
+
+    def config(body: dict | None) -> tuple[int, dict]:
+        if body:
+            if set(body) - {"proc_cost_ms"}:
+                return 400, {"error": "unknown_key", "allowed": ["proc_cost_ms"]}
+            try:
+                cost = float(body["proc_cost_ms"])
+            except (KeyError, TypeError, ValueError):
+                return 400, {"error": "bad_value"}
+            if not 0 <= cost <= 1000:
+                return 400, {"error": "out_of_range", "min": 0, "max": 1000}
+            old, proto.proc_cost_ms = proto.proc_cost_ms, cost
+            broker._log("config", proc_cost_ms=cost, old=old)
+        return 200, {"proc_cost_ms": proto.proc_cost_ms}
+
+    return {("GET", "/health"): lambda _b: (200, {"ok": True}),
+            ("GET", "/metrics"): metrics,
+            ("GET", "/config"): config,
+            ("POST", "/config"): config}
 
 
 async def send_paced(transport: asyncio.DatagramTransport, sends: list[Send],
@@ -378,10 +461,13 @@ async def send_paced(transport: asyncio.DatagramTransport, sends: list[Send],
 
 async def run_ticker(broker: Broker, period_s: float = 1.0,
                      on_tick: Callable[[], object] | None = None,
-                     transport: asyncio.DatagramTransport | None = None) -> None:
-    """Every period_s: broker.tick() (keep-alive), on_tick(), GWINFO retries (#D11)."""
+                     transport: asyncio.DatagramTransport | None = None,
+                     metrics: Metrics | None = None) -> None:
+    """Every period_s: metrics sample, broker.tick() (keep-alive), on_tick(), GWINFO retries."""
     while True:
         await asyncio.sleep(period_s)
+        if metrics is not None:
+            metrics.sample()
         broker.tick()
         if on_tick is not None:
             on_tick()
@@ -402,9 +488,17 @@ async def main() -> None:
         snap = SnapshotFile(broker, snap_path,
                             float(os.environ.get("SNAPSHOT_MAX_AGE_S", MAX_AGE_S)))
         snap.restore()
-    transport = await serve(broker, port=port)
+    metrics = Metrics()
+    transport, proto = await serve(broker, port=port, metrics=metrics,
+                                   proc_cost_ms=float(os.environ.get("PROC_COST_MS", "0")),
+                                   queue_max=int(os.environ.get("QUEUE_MAX", QUEUE_MAX)))
+    agent_port = int(os.environ.get("AGENT_PORT", AGENT_PORT))
+    http = await serve_http(agent_routes(broker, proto, lambda: "ACTIVE"),
+                            port=agent_port) if agent_port else None
     log_event("broker", node, "start", gw_id=gw_id, port=port,
-              subscriber=f"[{sub[0]}]:{sub[1]}", snapshot=snap_path or "-")
+              subscriber=f"[{sub[0]}]:{sub[1]}", snapshot=snap_path or "-",
+              agent_port=agent_port, proc_cost_ms=proto.proc_cost_ms,
+              cpu_limit=metrics.cpu_limit)
     if snap and snap.from_gw is not None and broker.gw_addr:
         # the restored state came from another broker: its clients must switch to us
         await send_paced(transport, broker.announce())
@@ -414,9 +508,12 @@ async def main() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):    # docker stop sends SIGTERM
         loop.add_signal_handler(sig, stop.set)
     ticker = asyncio.create_task(
-        run_ticker(broker, on_tick=snap.save_if_due if snap else None, transport=transport))
+        run_ticker(broker, on_tick=snap.save_if_due if snap else None, transport=transport,
+                   metrics=metrics))
     await stop.wait()
     ticker.cancel()
+    if http is not None:
+        http.close()
     if snap:
         snap.save_if_due(force=True)
     log_event("broker", node, "stop")

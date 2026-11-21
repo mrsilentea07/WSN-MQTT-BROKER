@@ -122,6 +122,28 @@ SLIP input του border router στο Contiki-NG (σωστό στη ρίζα, �
 πειράματα τρέχουν με το ίδιο pacing, οπότε οι συγκρίσεις MIG/B1 δεν επηρεάζονται· το baseline RTT του M2
 (65/135/180 ms) μετρήθηκε χωρίς pacing.
 
+### #D13 · 2026-11-21 · Metrics endpoint και τεχνητό κόστος ανά μήνυμα στον broker
+**Πρόβλημα:** ο controller χρειάζεται μετρική φόρτου ανά fog node (SPEC §6, §7). Με 10–50 αισθητήρες
+στα 0,1 msg/s ένας Python broker είναι πρακτικά αδρανής, άρα δεν θα υπήρχε ποτέ υπερφόρτωση να
+αντιμετωπίσουμε, και το B0 δεν θα «υπέφερε» (M3).
+**Απόφαση:**
+- Ο broker δεν επεξεργάζεται πια μέσα στο callback του UDP: τα datagrams μπαίνουν σε **ουρά**
+  (`QUEUE_MAX` = 1000, γεμάτη → drop `queue_full`) και ένας worker τα επεξεργάζεται με τη σειρά.
+- Κάθε datagram κοστίζει **`PROC_COST_MS`** CPU (busy loop, default 0). Η συνολική δουλειά είναι
+  έτσι ανάλογη του ρυθμού μηνυμάτων (utilization ≈ ρυθμός × κόστος): με 40 msg/s και 15 ms → ~60%,
+  με 30 ms → ~120% = κορεσμός, η ουρά μεγαλώνει, latency και retransmits ανεβαίνουν. Το κόστος
+  αλλάζει και την ώρα που τρέχει (`POST /config`), ώστε ένα σενάριο να «ανάβει» φόρτο σε χρόνο t.
+- Busy loop αντί για `sleep`: ο κορεσμός φαίνεται και στο `cpu_pct`, όπως σε πραγματικό server, και
+  ένας δεύτερος φόρτος στο ίδιο container (stress του loadgen) ανταγωνίζεται πραγματικά τον broker.
+- `cpu_pct` από το **cgroup** του container (όχι της διεργασίας) ως % του ορίου `cpus: 1.0` στο compose.
+- Ο agent (HTTP 8000: `/metrics`, `/health`, `/config`) τρέχει στο ίδιο asyncio loop με τον broker,
+  με stdlib (χωρίς νέα πακέτα). Ο worker κάνει `await asyncio.sleep(0)` μετά από κάθε datagram, ώστε
+  το HTTP να απαντά και σε κορεσμό.
+**Εναλλακτικές:** `sleep` ανάλογο του φόρτου (δεν φαίνεται στο CPU, ο controller θα έπρεπε να βλέπει
+μόνο latency) · χωριστή διεργασία agent (χρειάζεται IPC για queue_len/latency) · πραγματικός φόρτος
+μόνο από ψευδο-clients (χρειάζονται εκατοντάδες msg/s, φορτώνει και το δίκτυο/Cooja).
+**Ανοιχτό:** ποια μετρική χρησιμοποιεί ο controller (`cpu_pct` ή `busy_pct`), θα κριθεί τη Δευτέρα.
+
 ---
 
 ## Ανοιχτά [TBD] από τη SPEC v1
@@ -130,5 +152,5 @@ SLIP input του border router στο Contiki-NG (σωστό στη ρίζα, �
 - [ ] Παράθυρο διπλότυπων MsgId (§3.7)
 - [x] Θύρα subscriber και τρόπος προώθησης από τον broker (§2, §3.8, #D7)
 - [ ] Παράμετροι pre-copy και timeouts migration (§5.3, §5.4)
-- [ ] Μετρική φόρτου του controller: CPU ή latency (§7)
+- [ ] Μετρική φόρτου του controller: `cpu_pct`, `busy_pct` ή latency (§7, #D13)
 - [ ] Διάρκεια run, χρόνος εκκίνησης φόρτου, δεύτερο sweep (§10)

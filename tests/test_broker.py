@@ -429,7 +429,7 @@ async def end_to_end(count: int, qos: int = 0):
     sub_t, sub = await loop.create_datagram_endpoint(Collector, local_addr=("::1", 0))
     sub_addr = sub_t.get_extra_info("sockname")[:2]
     broker = Broker("fog-a", 1, sub_addr)
-    br_t = await serve(broker, host="::1", port=0)
+    br_t, _ = await serve(broker, host="::1", port=0)
     br_port = br_t.get_extra_info("sockname")[1]
     cfg = SensorConfig(broker="::1", port=br_port, node_id=100, local_port=0, qos=qos,
                        timeout=0.5)

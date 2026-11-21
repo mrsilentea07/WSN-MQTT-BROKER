@@ -56,6 +56,8 @@ docker exec subscriber python /app/loadgen/fake_sensor.py --broker fd01::10 --co
 | Έξοδος motes (`sim_time_us mote_id γραμμή`) | `tail -f logs/motes.log` |
 | Cooja / tunslip6 | `docker logs -f cooja` |
 | Κατάσταση / health | `docker compose -f docker/compose.yaml ps` |
+| Φόρτος brokers (`/metrics`, SPEC §6) | `docker exec subscriber python -m fog.watch fd01::10 fd01::11` |
+| Τεχνητό κόστος ανά μήνυμα (#D13) | `docker exec subscriber python -m fog.watch --set 20 fd01::10` |
 
 ## Tests (pytest)
 ```bash
