@@ -38,6 +38,12 @@ docker compose -f docker/compose.yaml down             # κλείσιμο
 xhost +local:docker
 COOJA_GUI=1 DISPLAY=:1 docker compose -f docker/compose.yaml up -d
 
+# Ρυθμίσεις firmware/δικτύου (περνούν από το compose στο cooja container· το build καθαρίζεται μόνο του)
+PUBLISH_QOS=0 docker compose -f docker/compose.yaml up -d      # αισθητήρες με QoS 0 (default 1)
+FULL_RECONNECT=1 docker compose -f docker/compose.yaml up -d   # B1: πλήρες reconnect σε GWINFO (default 0 = MIG)
+TUN_PACE_MS=0 docker compose -f docker/compose.yaml up -d      # χωρίς pacing στο tun0 (default 20, #D12)
+CSC=/home/user/wsn-mqtt/wsn/day2-border-router/day2.csc docker compose -f docker/compose.yaml up -d   # άλλη τοπολογία
+
 # Μόνο η πλευρά Fog, χωρίς Cooja (ανάπτυξη broker με τον ψεύτικο αισθητήρα)
 docker compose -f docker/compose.yaml up -d --no-deps fog-a subscriber
 docker exec subscriber python /app/loadgen/fake_sensor.py --broker fd01::10 --count 5 --qos 0
@@ -59,8 +65,13 @@ docker run --rm --sysctl net.ipv6.conf.all.disable_ipv6=0 -e PYTHONDONTWRITEBYTE
 ```
 
 ## Παγίδες
-- Ανοιχτό παλιό Cooja (`~/bin/cooja.sh`): κλείσ' το πριν το `up`.
+- Ανοιχτό παλιό Cooja (`~/bin/cooja.sh`): κλείσ' το πριν το `up`. Μοιράζεται το `~/contiki-ng` και
+  κρατά το lock του Gradle (`Timeout waiting to lock file hash cache`), οπότε το cooja container πεθαίνει.
+- Πριν από κάθε μέτρηση κάνε restart τον subscriber (`up -d --force-recreate subscriber`): το
+  `m2_summary` διαβάζει το `subscriber.log` από το τελευταίο `start`, και τα seq κάθε run ξεκινούν από 1.
 - Μην κάνεις build με `docker exec cooja make ...` ως root: αφήνει root-owned `build/` και
   `~/.cache/ccache`. Χρησιμοποίησε `docker exec -u user cooja ...`.
+- Το `docker/cooja-start.sh` αντιγράφεται **μέσα στο image** του cooja: μετά από αλλαγή του χρειάζεται
+  `up -d --build` (αλλιώς τρέχει το παλιό). Έλεγχος pacing: `docker exec cooja tc qdisc show dev tun0`.
 - Τα αρχεία του repo μέσα στα Python containers είναι read-only (`/app`). Οι αλλαγές κώδικα
   φαίνονται με `docker compose restart fog-a`, χωρίς rebuild.

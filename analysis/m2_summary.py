@@ -8,9 +8,11 @@ Sensor side (logs/motes.log, lines written by the .csc ScriptRunner):
 Subscriber side (logs/subscriber.log, only after its last "start" line):
     <ts_ms> subscriber subscriber recv 7 node=n2 via=fog-a ...
 
-PDR = unique (node, seq) at the subscriber / PUBLISHes sent. A PUBLISH with
-neither puback nor pub_fail yet is still in flight ("pending") and is left
-out of the denominator, so stopping a run does not count as a loss.
+PDR = unique (node, seq) at the subscriber / PUBLISHes sent. A QoS1 PUBLISH
+with neither puback nor pub_fail yet is still in flight ("pending") and is
+left out of the denominator, so stopping a run does not count as a loss.
+A QoS0 PUBLISH (qos=0) never gets an answer, so it counts as done at once
+(no RTT).
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ _START = " subscriber subscriber start "
 @dataclass
 class NodeStats:
     sent: set[int] = field(default_factory=set)
+    qos0: set[int] = field(default_factory=set)
     acked: set[int] = field(default_factory=set)
     failed: set[int] = field(default_factory=set)
     retx: int = 0
@@ -39,7 +42,7 @@ class NodeStats:
 
     @property
     def pending(self) -> set[int]:
-        return self.sent - self.acked - self.failed
+        return self.sent - self.acked - self.failed - self.qos0
 
     @property
     def pdr(self) -> float | None:
@@ -60,6 +63,8 @@ def parse_motes(lines, stats: dict[str, NodeStats]) -> None:
         s = stats.setdefault(node, NodeStats())
         if event == "pub":
             s.sent.add(seq)
+            if _fields(rest).get("qos") == "0":
+                s.qos0.add(seq)
         elif event == "puback":
             s.acked.add(seq)
             if "rtt_ms" in (f := _fields(rest)):
@@ -110,6 +115,7 @@ def table(stats: dict[str, NodeStats]) -> str:
         # node ids keep the seq sets apart in the total
         k = int(name[1:]) << 32
         total.sent |= {k | q for q in s.sent}
+        total.qos0 |= {k | q for q in s.qos0}
         total.acked |= {k | q for q in s.acked}
         total.failed |= {k | q for q in s.failed}
         total.recv |= {k | q for q in s.recv}

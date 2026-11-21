@@ -77,3 +77,28 @@ def test_table_rows_and_total():
     assert n2.split()[:9] == ["n2", "4", "2", "1", "1", "2", "2", "1", "66.7%"]
     total = lines[-1].split()
     assert total[0] == "all" and total[1] == "5" and total[8] == "75.0%"   # 3 of 4 done
+
+
+QOS0 = """\
+10000000 4 [INFO: App       ] 9900 sensor n4 pub 1 qos=0 msg_id=0
+20000000 4 [INFO: App       ] 19900 sensor n4 pub 2 qos=0 msg_id=0
+30000000 4 [INFO: App       ] 29900 sensor n4 pub 3 qos=0 msg_id=0
+""".splitlines()
+
+
+def test_qos0_counts_as_done_without_puback():
+    stats: dict[str, NodeStats] = {}
+    parse_motes(QOS0, stats)
+    parse_subscriber(["1 subscriber subscriber recv 1 node=n4 via=fog-a ts=1 value=1",
+                      "2 subscriber subscriber recv 3 node=n4 via=fog-a ts=3 value=1"], stats)
+    n4 = stats["n4"]
+    assert n4.qos0 == {1, 2, 3} and n4.pending == set()
+    assert n4.pdr == 2 / 3 and n4.rtt_ms == []
+
+
+def test_table_total_includes_qos0():
+    stats: dict[str, NodeStats] = {}
+    parse_motes(QOS0, stats)
+    total = table(stats).splitlines()[-1].split()
+    assert total[0] == "all" and total[1] == "3" and total[4] == "0"     # nothing pending
+    assert total[8] == "0.0%" and total[9] == "-"                        # no recv, no RTT

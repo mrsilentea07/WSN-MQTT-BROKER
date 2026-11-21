@@ -23,7 +23,10 @@
 #define RETRY_BACKOFF        (10 * CLOCK_SECOND)            /* after a failed exchange */
 
 #define PUBLISH_INTERVAL     (10 * CLOCK_SECOND)            /* SPEC §3.6 [TBD: 10 s] */
-#define PUBLISH_QOS          1                              /* SPEC §3.6 default; 0 or 1 */
+/* SPEC §3.6: 0 or 1. Set with `make PUBLISH_QOS=0` or compose PUBLISH_QOS (see Makefile). */
+#ifndef PUBLISH_QOS
+#define PUBLISH_QOS          1
+#endif
 
 /* Energy and traffic counters (SPEC §8 `energest`, `stats`; §9 energy) */
 #define STATS_INTERVAL       (60 * CLOCK_SECOND)            /* period of the two log lines */

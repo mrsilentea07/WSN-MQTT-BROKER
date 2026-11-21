@@ -4,12 +4,15 @@ all: $(CONTIKI_PROJECT)
 
 PROJECT_SOURCEFILES += mqttsn.c
 
-# 0 = MIG (keep the session on redirect), 1 = B1 (full reconnect). Cooja runs make with its
-# own environment, so the value comes from build/.full_reconnect, written by
-# docker/cooja-start.sh (which also cleans build/ when it changes). By hand: make FULL_RECONNECT=1
+# Build options. Cooja runs make with its own environment, so each value comes from a stamp
+# file build/.<name>, written by docker/cooja-start.sh (which also cleans build/ when one
+# changes). By hand: make FULL_RECONNECT=1 PUBLISH_QOS=0
+#   FULL_RECONNECT  0 = MIG (keep the session on redirect), 1 = B1 (full reconnect)
+#   PUBLISH_QOS     0 or 1 (SPEC §3.6)
 SENSOR_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 FULL_RECONNECT ?= $(shell cat $(SENSOR_DIR)build/.full_reconnect 2>/dev/null || echo 0)
-CFLAGS += -DMQTTSN_FULL_RECONNECT=$(FULL_RECONNECT)
+PUBLISH_QOS ?= $(shell cat $(SENSOR_DIR)build/.publish_qos 2>/dev/null || echo 1)
+CFLAGS += -DMQTTSN_FULL_RECONNECT=$(FULL_RECONNECT) -DPUBLISH_QOS=$(PUBLISH_QOS)
 
 # Repo and contiki-ng are siblings in $HOME (host) and in /home/user (container).
 CONTIKI ?= ../../../contiki-ng

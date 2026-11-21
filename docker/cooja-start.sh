@@ -4,6 +4,7 @@
 #       (<commands> builds the motes, SerialSocketServer opens port 60001)
 #   (3) wait for port 60001
 #   (4) start tunslip6 -> tun0 with fd00::1/64
+#   (5) pace packets into the WSN on tun0 (DECISIONS #D12)
 # If Cooja or tunslip6 exits, the script (and the container) exits too.
 set -euo pipefail
 
@@ -14,16 +15,25 @@ COOJA_GUI="${COOJA_GUI:-0}"   # 1 = GUI (development), 0 = headless, auto-starts
 # Mote output file written by the ScriptRunner in the .csc (directory must exist)
 if [ -n "${MOTE_LOG:-}" ]; then mkdir -p "$(dirname "$MOTE_LOG")"; fi
 
-# Sensor firmware mode: FULL_RECONNECT=0 MIG, 1 B1 (wsn/sensor/Makefile). It reaches make
-# through the environment; object files do not depend on it, so clean the build when it changes.
+# Sensor firmware build options (wsn/sensor/Makefile): FULL_RECONNECT=0 MIG / 1 B1,
+# PUBLISH_QOS=0/1. Cooja's make does not inherit them, so they go through stamp files
+# build/.<name>; object files do not depend on them, so clean the build when one changes.
 SENSOR_DIR="${SENSOR_DIR:-/home/user/wsn-mqtt/wsn/sensor}"
-export FULL_RECONNECT="${FULL_RECONNECT:-0}"
-stamp="$SENSOR_DIR/build/.full_reconnect"
-if [ "$(cat "$stamp" 2>/dev/null || true)" != "$FULL_RECONNECT" ]; then
-  echo "[cooja-start] FULL_RECONNECT=$FULL_RECONNECT changed: cleaning $SENSOR_DIR/build"
+FULL_RECONNECT="${FULL_RECONNECT:-0}"
+PUBLISH_QOS="${PUBLISH_QOS:-1}"
+changed=""
+for opt in "full_reconnect:$FULL_RECONNECT" "publish_qos:$PUBLISH_QOS"; do
+  name="${opt%%:*}"; value="${opt#*:}"
+  if [ "$(cat "$SENSOR_DIR/build/.$name" 2>/dev/null || true)" != "$value" ]; then
+    changed="$changed $name=$value"
+  fi
+done
+if [ -n "$changed" ]; then
+  echo "[cooja-start] build options changed:$changed — cleaning $SENSOR_DIR/build"
   rm -rf "$SENSOR_DIR/build"
   mkdir -p "$SENSOR_DIR/build"
-  echo "$FULL_RECONNECT" > "$stamp"
+  echo "$FULL_RECONNECT" > "$SENSOR_DIR/build/.full_reconnect"
+  echo "$PUBLISH_QOS" > "$SENSOR_DIR/build/.publish_qos"
 fi
 
 # (1)+(2)
@@ -43,6 +53,19 @@ done
 echo "[cooja-start] port 60001 open, starting tunslip6"
 # TUNSLIP6_FLAGS: extra tunslip6 options; compose sets -v1 (DECISIONS #D8). Others: -v5 = hex dump
 make -C "$BR_DIR" TARGET=cooja connect-router-cooja PREFIX="${TUNSLIP6_FLAGS:-} fd00::1/64" &
+
+# (5) Two packets that reach the border router back to back over SLIP collide in its buffer:
+# the first is lost and the second is delivered twice (DECISIONS #D12). netem slot lets at
+# most one packet per TUN_PACE_MS slot into tun0, from all senders together. 0 = off.
+TUN_PACE_MS="${TUN_PACE_MS:-20}"
+if [ "$TUN_PACE_MS" != 0 ]; then
+  for _ in $(seq 1 30); do ip link show tun0 >/dev/null 2>&1 && break; sleep 1; done
+  if sudo -n tc qdisc replace dev tun0 root netem slot "${TUN_PACE_MS}ms" "${TUN_PACE_MS}ms" packets 1; then
+    echo "[cooja-start] tun0 pacing: 1 packet per ${TUN_PACE_MS} ms"
+  else
+    echo "[cooja-start] WARNING: tun0 pacing not set"
+  fi
+fi
 
 wait -n
 echo "[cooja-start] Cooja or tunslip6 exited, stopping"

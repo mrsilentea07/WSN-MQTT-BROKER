@@ -38,7 +38,7 @@
 |---|---|---|
 | WSN prefix | `fd00::/64` | Από tunslip6 |
 | Border router (mote 1) | `fd00::201:1:1:1` | Ο mote N έχει `fd00::20N:N:N:N` (hex) |
-| tun0 στο cooja | `fd00::1` | tunslip6 `-a 127.0.0.1 fd00::1/64` |
+| tun0 στο cooja | `fd00::1` | tunslip6 `-v1 -a 127.0.0.1 fd00::1/64` (#D8) · pacing 1 πακέτο / 20 ms προς το WSN (#D12) |
 | Docker network `wsnfog` | `fd01::/64` | user-defined bridge, `enable_ipv6: true` |
 | cooja (eth0) | `fd01::2` | Router προς `fd00::/64` |
 | fog-a / fog-b / fog-c | `fd01::10` / `::11` / `::12` | UDP 1884 MQTT-SN · TCP 7000 migration · TCP 8000 metrics/εντολές |
@@ -145,9 +145,15 @@ GwId (MQTT-SN Gateway ID): fog-a = 1, fog-b = 2, fog-c = 3.
   2. **δεν** ξαναστέλνει CONNECT/REGISTER (η session και τα TopicId μεταφέρθηκαν),
   3. ξαναστέλνει αμέσως στον νέο broker ό,τι εκκρεμεί (QoS1 PUBLISH χωρίς PUBACK με DUP = 1),
      με νέο μετρητή προσπαθειών.
-- Σε B1 mode (`FULL_RECONNECT=1`): μετά από GWINFO ή keep-alive timeout κάνει πλήρες
-  CONNECT + REGISTER στον επόμενο broker της λίστας· το εκκρεμές PUBLISH χάνεται
-  (`pub_fail reason=redirect`).
+- Σε B1 mode (`FULL_RECONNECT=1`): μετά από GWINFO κάνει πλήρες CONNECT + REGISTER στον νέο
+  broker· το εκκρεμές PUBLISH χάνεται (`pub_fail reason=redirect`).
+- **Failover (και στα δύο modes):** αν ένα exchange (CONNECT, REGISTER, PUBLISH QoS1, PINGREQ) δεν
+  πάρει **καμία** απάντηση μετά από όλες τις προσπάθειες (`no_reply`), ο broker θεωρείται νεκρός:
+  ο client πηγαίνει στον επόμενο της λίστας (κυκλικά `::10 → ::11 → ::12 → ::10`), log `failover`,
+  και κάνει CONNECT + REGISTER εκεί **χωρίς** αναμονή. Αρνητική απάντηση = ο broker ζει: μένει,
+  αναμονή `RETRY_BACKOFF`. Μόνο μετά από πλήρη κύκλο χωρίς καμία απάντηση (πιθανό πρόβλημα στο WSN)
+  περιμένει `RETRY_BACKOFF`. Με QoS0 στο ACTIVE δεν έρχεται ποτέ απάντηση, οπότε ο client στέλνει
+  και PINGREQ κάθε `KEEPALIVE_S` (μετά από ένα PUBLISH) για να καταλάβει νεκρό broker.
 
 ### 3.6 Payload δεδομένων (Data του PUBLISH)
 Δυαδικό, 12 bytes, big-endian **[TBD: επιβεβαίωση]**:
@@ -159,7 +165,9 @@ GwId (MQTT-SN Gateway ID): fog-a = 1, fog-b = 2, fog-c = 3.
 | 6 | 4 | ts_ms | χρόνος προσομοίωσης κατά την αποστολή (ms, mod 2^32) |
 | 10 | 2 | value | ψευδο-μέτρηση (π.χ. θερμοκρασία × 100), **signed `int16`** (C: `int16_t`) |
 
-Default publish interval: **[TBD: 10 s]**. Default QoS: 1.
+Default publish interval: **[TBD: 10 s]**. Default QoS: 1 (ρύθμιση build `PUBLISH_QOS`, compose
+`PUBLISH_QOS=0|1`). Το πρώτο PUBLISH φεύγει **αμέσως** μόλις ο client μπει σε ACTIVE (και μετά από κάθε
+reconnect/failover) και μετά κάθε publish interval. Σε MIG redirect το πρόγραμμα αποστολών δεν αλλάζει.
 
 ### 3.7 Χρονικά όρια broker
 - Keep-alive: ο broker θεωρεί τον client νεκρό μετά από `1.5 × Duration` χωρίς κανένα μήνυμα.
@@ -321,7 +329,7 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 
 | component | events |
 |---|---|
-| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover gw=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
+| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover from= to= reason=`, `pingreq`, `pingresp rtt_ms=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
 | broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd` |
 | agent | `mig_start`, `mig_phase phase=`, `mig_done downtime_ms= size_bytes=`, `mig_abort reason=` |
 | controller | `sample node= load=`, `decide src= dst=`, `cooldown` |

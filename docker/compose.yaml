@@ -52,7 +52,9 @@ services:
       # a 0x0a as a text line and drops them, which corrupts IPv6 packets with payload
       # length 10 (e.g. MQTT-SN PINGREQ/DISCONNECT) and kills tunslip6. See DECISIONS #D8.
       TUNSLIP6_FLAGS: ${TUNSLIP6_FLAGS:--v1}
+      TUN_PACE_MS: ${TUN_PACE_MS:-20}   # 1 packet per slot into the WSN (BR SLIP race, #D12); 0 = off
       FULL_RECONNECT: ${FULL_RECONNECT:-0}   # sensors: 0 = MIG (keep session on GWINFO), 1 = B1
+      PUBLISH_QOS: ${PUBLISH_QOS:-1}         # sensors: PUBLISH QoS 0 or 1 (SPEC §3.6)
       DISPLAY: ${DISPLAY:-:0}
       LOCAL_UID: ${LOCAL_UID:-1000}
       LOCAL_GID: ${LOCAL_GID:-1000}

@@ -3,14 +3,15 @@
  *
  *   WAIT_NETWORK --(RPL route)--> CONNECTING --(CONNACK ok)--> REGISTERING --(REGACK ok)--> ACTIVE
  *        ^                             |                            |                         |
- *        +------ RETRY_BACKOFF <-------+------ no/negative reply ---+---- PINGRESP missing ---+
+ *        +--- negative reply: RETRY_BACKOFF, same broker -----------+-------------------------+
+ *        +--- no reply: failover to the next known broker (backoff only after a full cycle) -+
  *
  * WAIT_NETWORK replaces SEARCHGW: multicast does not cross the border router, the broker
  * address is configured (SPEC §3.5). Every request waits REPLY_TIMEOUT for its reply and
- * is sent up to REPLY_ATTEMPTS times. ACTIVE sends one PUBLISH (SPEC §3.6 payload) every
- * PUBLISH_INTERVAL; with QoS 1 it waits for PUBACK and retransmits with DUP=1 and the same
+ * is sent up to REPLY_ATTEMPTS times. ACTIVE sends one PUBLISH (SPEC §3.6 payload) at once,
+ * then every PUBLISH_INTERVAL; with QoS 1 it waits for PUBACK and retransmits with DUP=1 and the same
  * MsgId. The PUBLISHes keep the broker's keep-alive (1.5 x KEEPALIVE_S) alive, so ACTIVE
- * sends no PINGREQ. seq starts at 1 and is never reset, also not on reconnect (PDR).
+ * sends no PINGREQ with QoS 1 (with QoS 0 see Failover below). seq starts at 1 and is never reset, also not on reconnect (PDR).
  *
  * Redirect (SPEC §3.5): a unicast GWINFO (GwAdd = new broker) or ADVERTISE (new broker =
  * sender) from a known broker towards a known broker changes the broker address at once.
@@ -18,6 +19,14 @@
  * a request waiting for its reply is sent again to the new broker right away (PUBLISH with
  * DUP=1, same MsgId) with fresh attempts. B1 (=1): CONNECT + REGISTER at the new broker;
  * a PUBLISH in flight is given up (pub_fail reason=redirect).
+ *
+ * Failover (SPEC §3.5, both modes): when an exchange gets no reply at all (no_reply), the
+ * broker is taken as dead and the client moves to the next KNOWN_BROKERS entry (round robin)
+ * and does CONNECT + REGISTER there, without RETRY_BACKOFF. A negative reply means the broker
+ * is alive: stay, back off. Only after a full cycle without any reply (every known broker
+ * silent, likely a WSN problem) does it wait RETRY_BACKOFF. With QoS 0 nothing is ever
+ * answered in ACTIVE, so there it also sends a PINGREQ every PING_INTERVAL (after a PUBLISH)
+ * to notice a dead broker.
  *
  * Log lines follow SPEC §8:  <ts_ms> sensor n<id> <event> <seq|-> key=value ...
  * (ts_ms = time since boot = simulation time in Cooja).
@@ -74,6 +83,15 @@ static uip_ipaddr_t redirect_addr;
 static uint8_t redirect_gw;
 static uint8_t redirect_type;
 
+/* failover (SPEC §3.5): index of `broker` in known_brokers, brokers silent in a row */
+static uint8_t broker_idx;
+static uint8_t silent_streak;
+static uint8_t publish_now;          /* first PUBLISH right after (re)entering ACTIVE */
+#if PUBLISH_QOS == 0
+static uint8_t ping_now;             /* QoS 0, ACTIVE: next exchange is a PINGREQ */
+static clock_time_t last_ping_at;
+#endif
+
 /* MQTT-SN traffic of this client, totals since boot (SPEC §8 `stats`) */
 static uint32_t msg_tx, msg_rx, bytes_tx, bytes_rx;
 
@@ -127,6 +145,32 @@ is_known_broker(const uip_ipaddr_t *a)
   }
   return 0;
 }
+
+/* Index of a in known_brokers (0 if not there; callers pass known brokers). */
+static uint8_t
+known_index(const uip_ipaddr_t *a)
+{
+  uint8_t i;
+  for(i = 0; i < NUM_KNOWN_BROKERS; i++) {
+    if(uip_ipaddr_cmp(a, &known_brokers[i])) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+/* The broker did not answer: move to the next known broker (SPEC §8 `failover`). */
+static void
+failover(void)
+{
+  static char from[UIPLIB_IPV6_MAX_STR_LEN];
+
+  uiplib_ipaddr_snprint(from, sizeof(from), &broker);
+  broker_idx = (broker_idx + 1) % NUM_KNOWN_BROKERS;
+  uip_ipaddr_copy(&broker, &known_brokers[broker_idx]);
+  LOG_INFO("%lu sensor %s failover - from=%s to=%s reason=no_reply silent=%u\n",
+           now_ms(), client_id, from, addr_str(&broker), silent_streak);
+}
 /*---------------------------------------------------------------------------*/
 /* GWINFO/ADVERTISE from the rx callback: check it and leave it for the process. */
 static void
@@ -161,6 +205,7 @@ static void
 take_redirect(void)
 {
   uip_ipaddr_copy(&broker, &redirect_addr);
+  broker_idx = known_index(&broker);
   redirect_pending = 0;
   LOG_INFO("%lu sensor %s gwinfo - gw=%u addr=%s type=%s mode=%s state=%s\n",
            now_ms(), client_id, redirect_gw, addr_str(&broker), mqttsn_type_name(redirect_type),
@@ -217,7 +262,18 @@ prepare_request(void)
     LOG_INFO("%lu sensor %s register - topic=%s msg_id=%u\n",
              now_ms(), client_id, topic_name, expect_msg_id);
     break;
-  default:                           /* ST_ACTIVE: one measurement */
+  default:                           /* ST_ACTIVE: one measurement (or a QoS 0 PINGREQ) */
+#if PUBLISH_QOS == 0
+    if(ping_now) {
+      ping_now = 0;
+      last_ping_at = clock_time();
+      tx_len = mqttsn_build_pingreq(tx_buf, sizeof(tx_buf));
+      expect_type = MQTTSN_PINGRESP;
+      LOG_INFO("%lu sensor %s pingreq - broker=%s\n", now_ms(), client_id, addr_str(&broker));
+      break;
+    }
+#endif
+    publish_now = 0;
     seq++;
     mqttsn_pack_sensor_data(payload, node_id, seq, (uint32_t)now_ms(),
                             2000 + (int16_t)(random_rand() % 500));
@@ -257,8 +313,16 @@ handle_reply(void)
     }
     topic_id = reply.topic_id;
     set_state(ST_ACTIVE);
+    publish_now = 1;                 /* do not wait a whole PUBLISH_INTERVAL after a reconnect */
+#if PUBLISH_QOS == 0
+    last_ping_at = clock_time();
+#endif
     return 1;
-  default:                           /* ST_ACTIVE: PUBACK */
+  default:                           /* ST_ACTIVE: PUBACK (or PINGRESP) */
+    if(reply.type == MQTTSN_PINGRESP) {
+      LOG_INFO("%lu sensor %s pingresp - rtt_ms=%lu\n", now_ms(), client_id, rtt_ms());
+      return 1;
+    }
     LOG_INFO("%lu sensor %s puback %lu rtt_ms=%lu rc=%u\n",
              now_ms(), client_id, (unsigned long)seq, rtt_ms(), reply.return_code);
     return reply.return_code == MQTTSN_RC_ACCEPTED;   /* e.g. 0x02: session lost -> reconnect */
@@ -281,6 +345,7 @@ PROCESS_THREAD(sensor_process, ev, data)
   for(i = 0; i < NUM_KNOWN_BROKERS; i++) {
     uiplib_ipaddrconv(known_broker_strs[i], &known_brokers[i]);
   }
+  broker_idx = known_index(&broker);
   simple_udp_register(&udp_conn, CLIENT_PORT, NULL, BROKER_PORT, udp_rx_callback);
   state = ST_WAIT_NETWORK;
   LOG_INFO("%lu sensor %s boot - broker=%s keepalive=%u mode=%s\n", now_ms(), client_id,
@@ -300,7 +365,14 @@ PROCESS_THREAD(sensor_process, ev, data)
       }
       continue;
     }
-    if(state == ST_ACTIVE) {
+#if PUBLISH_QOS == 0
+    if(state == ST_ACTIVE && clock_time() - last_ping_at >= PING_INTERVAL) {
+      ping_now = 1;                            /* right after the last PUBLISH */
+    }
+    if(state == ST_ACTIVE && !ping_now && !publish_now) {
+#else
+    if(state == ST_ACTIVE && !publish_now) {
+#endif
       etimer_set(&timer, PUBLISH_INTERVAL);
       while(state == ST_ACTIVE && !etimer_expired(&timer)) {
         PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer) || redirect_pending);
@@ -357,6 +429,9 @@ PROCESS_THREAD(sensor_process, ev, data)
       }
     }
 
+    if(got_reply) {
+      silent_streak = 0;                       /* this broker is alive */
+    }
     if(expect_type == 0 || (got_reply && handle_reply())) {
       continue;
     }
@@ -371,6 +446,18 @@ PROCESS_THREAD(sensor_process, ev, data)
     }
     if(b1_redirect) {
       set_state(ST_CONNECTING);                /* no backoff: the new broker is waiting */
+      continue;
+    }
+    if(!got_reply) {                           /* silent broker: try the next one (failover) */
+      silent_streak++;
+      failover();
+      set_state(ST_WAIT_NETWORK);              /* checks the route, 1-2 s jitter */
+      if(silent_streak < NUM_KNOWN_BROKERS) {
+        continue;                              /* no backoff */
+      }
+      silent_streak = 0;                       /* full cycle: maybe the WSN, back off */
+      etimer_set(&timer, RETRY_BACKOFF);
+      PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));
       continue;
     }
     set_state(ST_WAIT_NETWORK);
