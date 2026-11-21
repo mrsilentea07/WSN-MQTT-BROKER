@@ -3,6 +3,16 @@
 
 /* Broker (SPEC §2): fog-a. SEARCHGW does not cross the border router (SPEC §3.5). */
 #define BROKER_ADDR          "fd01::10"
+
+/* Known brokers (SPEC §3.5): GWINFO/ADVERTISE may redirect the client only to one of these,
+ * and only when sent by one of these. fd01::12 = third slot (e.g. a mobile broker later). */
+#define KNOWN_BROKERS        { "fd01::10", "fd01::11", "fd01::12" }
+
+/* B1 (SPEC §3.5, §10): 1 = after GWINFO/ADVERTISE do a full CONNECT + REGISTER at the new
+ * broker; 0 = keep the session (MIG). Set with `make FULL_RECONNECT=1` (see Makefile). */
+#ifndef MQTTSN_FULL_RECONNECT
+#define MQTTSN_FULL_RECONNECT 0
+#endif
 #define BROKER_PORT          1884
 #define CLIENT_PORT          1884          /* SPEC §3.1: fixed client port */
 

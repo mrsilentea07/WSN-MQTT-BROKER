@@ -14,6 +14,18 @@ COOJA_GUI="${COOJA_GUI:-0}"   # 1 = GUI (development), 0 = headless, auto-starts
 # Mote output file written by the ScriptRunner in the .csc (directory must exist)
 if [ -n "${MOTE_LOG:-}" ]; then mkdir -p "$(dirname "$MOTE_LOG")"; fi
 
+# Sensor firmware mode: FULL_RECONNECT=0 MIG, 1 B1 (wsn/sensor/Makefile). It reaches make
+# through the environment; object files do not depend on it, so clean the build when it changes.
+SENSOR_DIR="${SENSOR_DIR:-/home/user/wsn-mqtt/wsn/sensor}"
+export FULL_RECONNECT="${FULL_RECONNECT:-0}"
+stamp="$SENSOR_DIR/build/.full_reconnect"
+if [ "$(cat "$stamp" 2>/dev/null || true)" != "$FULL_RECONNECT" ]; then
+  echo "[cooja-start] FULL_RECONNECT=$FULL_RECONNECT changed: cleaning $SENSOR_DIR/build"
+  rm -rf "$SENSOR_DIR/build"
+  mkdir -p "$SENSOR_DIR/build"
+  echo "$FULL_RECONNECT" > "$stamp"
+fi
+
 # (1)+(2)
 if [ "$COOJA_GUI" = 1 ]; then ARGS="$CSC"; else ARGS="--no-gui $CSC"; fi
 echo "[cooja-start] starting Cooja: $ARGS"

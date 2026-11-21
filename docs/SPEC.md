@@ -131,15 +131,23 @@ GwId (MQTT-SN Gateway ID): fog-a = 1, fog-b = 2, fog-c = 3.
 
 ### 3.5 Gateway discovery και ανακατεύθυνση
 - **Δεν** χρησιμοποιούμε SEARCHGW/ADVERTISE με multicast/broadcast, γιατί δεν περνούν τον border router.
-- Αρχικός broker: σταθερός στο `wsn/project-conf.h` (`MQTTSN_BROKER_ADDR = fd01::10`).
-- Κάθε client κρατά λίστα γνωστών brokers (`fd01::10`, `fd01::11`, `fd01::12`) για το B1 failover.
+- Αρχικός broker: σταθερός στο `wsn/sensor/project-conf.h` (`BROKER_ADDR = fd01::10`).
+- Κάθε client κρατά λίστα γνωστών brokers (`KNOWN_BROKERS` = `fd01::10`, `fd01::11`, `fd01::12`).
+  GWINFO/ADVERTISE γίνεται δεκτό **μόνο** αν ο αποστολέας και η νέα διεύθυνση είναι στη λίστα·
+  αλλιώς drop (`unknown_broker`).
 - **Ανακατεύθυνση μετά από migration:** ο νέος broker στέλνει **unicast GWINFO** (με GwAdd) σε κάθε
-  migrated client. Ο client:
+  migrated client (#D11):
+  - απέχει 50 ms ανάμεσα σε διαφορετικούς clients (για να μη γεμίσει το WSN),
+  - ξαναστέλνει στον ίδιο client κάθε **2 s**, έως **5 φορές**, μέχρι να λάβει το πρώτο του μήνυμα
+    (log `announce_ok`)· μετά τις 5 αποτυχίες log `announce_fail`.
+- Ο client, όταν δεχτεί GWINFO (MIG mode):
   1. αλλάζει τη διεύθυνση broker,
   2. **δεν** ξαναστέλνει CONNECT/REGISTER (η session και τα TopicId μεταφέρθηκαν),
-  3. ξαναστέλνει στον νέο broker ό,τι QoS1 PUBLISH δεν έχει πάρει PUBACK (DUP = 1).
-- Σε B1 mode (flag `MQTTSN_FULL_RECONNECT=1`): μετά από GWINFO ή keep-alive timeout κάνει
-  πλήρες CONNECT + REGISTER στον επόμενο broker της λίστας.
+  3. ξαναστέλνει αμέσως στον νέο broker ό,τι εκκρεμεί (QoS1 PUBLISH χωρίς PUBACK με DUP = 1),
+     με νέο μετρητή προσπαθειών.
+- Σε B1 mode (`FULL_RECONNECT=1`): μετά από GWINFO ή keep-alive timeout κάνει πλήρες
+  CONNECT + REGISTER στον επόμενο broker της λίστας· το εκκρεμές PUBLISH χάνεται
+  (`pub_fail reason=redirect`).
 
 ### 3.6 Payload δεδομένων (Data του PUBLISH)
 Δυαδικό, 12 bytes, big-endian **[TBD: επιβεβαίωση]**:

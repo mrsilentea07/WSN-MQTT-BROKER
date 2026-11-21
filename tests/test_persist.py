@@ -154,3 +154,24 @@ def test_save_error_is_logged_not_raised(tmp_path, capsys):
     sf = SnapshotFile(b, str(tmp_path / "no_dir" / "s.json"))
     assert sf.save_if_due() is False
     assert "state_save_error" in capsys.readouterr().out
+
+
+# --- snapshot of another broker = offline migration ----------------------------
+
+def test_restore_own_snapshot_is_not_foreign(tmp_path):
+    p = str(tmp_path / "s.json")
+    save(busy(broker()).export_state(), p)
+    sf = SnapshotFile(broker(), p)
+    sf.restore()
+    assert sf.from_gw is None
+
+
+def test_restore_foreign_snapshot_remembers_source_gw(tmp_path, capsys):
+    p = str(tmp_path / "s.json")
+    save(busy(broker()).export_state(), p)               # written by fog-a, gw_id 1
+    b = Broker("fog-b", 2, SUB, gw_addr="fd01::11")
+    sf = SnapshotFile(b, p)
+    assert sf.restore() == "restored"
+    assert sf.from_gw == 1 and b.state.gw_id == 2
+    assert "from_gw=1" in capsys.readouterr().out
+    assert len(b.announce()) == 1                         # n2 is told to switch to fog-b

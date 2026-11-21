@@ -12,6 +12,13 @@
  * MsgId. The PUBLISHes keep the broker's keep-alive (1.5 x KEEPALIVE_S) alive, so ACTIVE
  * sends no PINGREQ. seq starts at 1 and is never reset, also not on reconnect (PDR).
  *
+ * Redirect (SPEC §3.5): a unicast GWINFO (GwAdd = new broker) or ADVERTISE (new broker =
+ * sender) from a known broker towards a known broker changes the broker address at once.
+ * MIG (MQTTSN_FULL_RECONNECT=0): the session moved with the state, so no CONNECT/REGISTER;
+ * a request waiting for its reply is sent again to the new broker right away (PUBLISH with
+ * DUP=1, same MsgId) with fresh attempts. B1 (=1): CONNECT + REGISTER at the new broker;
+ * a PUBLISH in flight is given up (pub_fail reason=redirect).
+ *
  * Log lines follow SPEC §8:  <ts_ms> sensor n<id> <event> <seq|-> key=value ...
  * (ts_ms = time since boot = simulation time in Cooja).
  *
@@ -30,6 +37,7 @@
 #include "random.h"
 #include "mqttsn.h"
 #include <stdio.h>
+#include <string.h>
 
 #include "sys/log.h"
 #define LOG_MODULE "App"
@@ -56,6 +64,15 @@ static uint16_t expect_msg_id;       /* 0 = reply carries no MsgId */
 static uint8_t got_reply;
 static struct mqttsn_msg reply;
 static clock_time_t sent_at;
+
+/* redirect (SPEC §3.5): set by the rx callback, taken by the process */
+static const char *const known_broker_strs[] = KNOWN_BROKERS;
+#define NUM_KNOWN_BROKERS (sizeof(known_broker_strs) / sizeof(known_broker_strs[0]))
+static uip_ipaddr_t known_brokers[NUM_KNOWN_BROKERS];
+static uint8_t redirect_pending;
+static uip_ipaddr_t redirect_addr;
+static uint8_t redirect_gw;
+static uint8_t redirect_type;
 
 /* MQTT-SN traffic of this client, totals since boot (SPEC §8 `stats`) */
 static uint32_t msg_tx, msg_rx, bytes_tx, bytes_rx;
@@ -90,6 +107,65 @@ new_msg_id(void)
   next_msg_id = next_msg_id == 0xffff ? 1 : next_msg_id + 1;   /* 1..65535, never 0 */
   return next_msg_id;
 }
+
+static const char *
+addr_str(const uip_ipaddr_t *a)
+{
+  static char buf[UIPLIB_IPV6_MAX_STR_LEN];
+  uiplib_ipaddr_snprint(buf, sizeof(buf), a);
+  return buf;
+}
+
+static int
+is_known_broker(const uip_ipaddr_t *a)
+{
+  uint8_t i;
+  for(i = 0; i < NUM_KNOWN_BROKERS; i++) {
+    if(uip_ipaddr_cmp(a, &known_brokers[i])) {
+      return 1;
+    }
+  }
+  return 0;
+}
+/*---------------------------------------------------------------------------*/
+/* GWINFO/ADVERTISE from the rx callback: check it and leave it for the process. */
+static void
+on_redirect(const struct mqttsn_msg *m, const uip_ipaddr_t *sender)
+{
+  static uip_ipaddr_t to;
+
+  if(m->type == MQTTSN_GWINFO) {
+    memcpy(&to, m->gw_addr, sizeof(to));
+  } else {
+    uip_ipaddr_copy(&to, sender);               /* ADVERTISE: the sender is the broker */
+  }
+  if(!is_known_broker(sender) || !is_known_broker(&to)) {
+    LOG_INFO("%lu sensor %s drop - reason=unknown_broker type=%s to=%s\n", now_ms(),
+             client_id, mqttsn_type_name(m->type), addr_str(&to));
+    return;
+  }
+  if(uip_ipaddr_cmp(&to, &broker)) {
+    LOG_INFO("%lu sensor %s drop - reason=same_broker type=%s gw=%u\n", now_ms(),
+             client_id, mqttsn_type_name(m->type), m->gw_id);
+    return;
+  }
+  uip_ipaddr_copy(&redirect_addr, &to);
+  redirect_gw = m->gw_id;
+  redirect_type = m->type;
+  redirect_pending = 1;
+  process_poll(&sensor_process);
+}
+
+/* Switch to the redirect target (SPEC §8 `gwinfo gw=`). */
+static void
+take_redirect(void)
+{
+  uip_ipaddr_copy(&broker, &redirect_addr);
+  redirect_pending = 0;
+  LOG_INFO("%lu sensor %s gwinfo - gw=%u addr=%s type=%s mode=%s state=%s\n",
+           now_ms(), client_id, redirect_gw, addr_str(&broker), mqttsn_type_name(redirect_type),
+           MQTTSN_FULL_RECONNECT ? "reconnect" : "keep", state_names[state]);
+}
 /*---------------------------------------------------------------------------*/
 static void
 udp_rx_callback(struct simple_udp_connection *c,
@@ -104,6 +180,10 @@ udp_rx_callback(struct simple_udp_connection *c,
   bytes_rx += datalen;
   if(err != NULL) {
     LOG_INFO("%lu sensor %s drop - reason=%s len=%u\n", now_ms(), client_id, err, datalen);
+    return;
+  }
+  if(msg.type == MQTTSN_GWINFO || msg.type == MQTTSN_ADVERTISE) {
+    on_redirect(&msg, sender_addr);
     return;
   }
   if(got_reply || msg.type != expect_type ||
@@ -128,7 +208,7 @@ prepare_request(void)
                                   MQTTSN_FLAG_CLEAN_SESSION);
     expect_type = MQTTSN_CONNACK;
     LOG_INFO("%lu sensor %s connect - keepalive=%u broker=%s\n",
-             now_ms(), client_id, KEEPALIVE_S, BROKER_ADDR);
+             now_ms(), client_id, KEEPALIVE_S, addr_str(&broker));
     break;
   case ST_REGISTERING:
     expect_msg_id = new_msg_id();
@@ -189,22 +269,32 @@ PROCESS_THREAD(sensor_process, ev, data)
 {
   static struct etimer timer;
   static uint8_t attempt;
+  static uint8_t sends;              /* sends of the current request (> 0 -> DUP / retx) */
+  static uint8_t b1_redirect;        /* B1: current exchange given up for a redirect */
+  static uint8_t i;
 
   PROCESS_BEGIN();
 
   snprintf(client_id, sizeof(client_id), "n%u", node_id);
   snprintf(topic_name, sizeof(topic_name), "wsn/%u/data", node_id);
   uiplib_ipaddrconv(BROKER_ADDR, &broker);
+  for(i = 0; i < NUM_KNOWN_BROKERS; i++) {
+    uiplib_ipaddrconv(known_broker_strs[i], &known_brokers[i]);
+  }
   simple_udp_register(&udp_conn, CLIENT_PORT, NULL, BROKER_PORT, udp_rx_callback);
   state = ST_WAIT_NETWORK;
-  LOG_INFO("%lu sensor %s boot - broker=%s keepalive=%u\n",
-           now_ms(), client_id, BROKER_ADDR, KEEPALIVE_S);
+  LOG_INFO("%lu sensor %s boot - broker=%s keepalive=%u mode=%s\n", now_ms(), client_id,
+           BROKER_ADDR, KEEPALIVE_S, MQTTSN_FULL_RECONNECT ? "B1" : "MIG");
 
   while(1) {
     if(state == ST_WAIT_NETWORK) {
       /* jitter so that motes do not all start at once */
       etimer_set(&timer, CLOCK_SECOND + random_rand() % CLOCK_SECOND);
-      PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));
+      PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer) || redirect_pending);
+      if(redirect_pending) {
+        take_redirect();                       /* the next CONNECT goes to the new broker */
+        continue;
+      }
       if(NETSTACK_ROUTING.node_is_reachable()) {
         set_state(ST_CONNECTING);
       }
@@ -212,14 +302,29 @@ PROCESS_THREAD(sensor_process, ev, data)
     }
     if(state == ST_ACTIVE) {
       etimer_set(&timer, PUBLISH_INTERVAL);
-      PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer));
+      while(state == ST_ACTIVE && !etimer_expired(&timer)) {
+        PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer) || redirect_pending);
+        if(redirect_pending) {
+          take_redirect();                     /* MIG: keep the publish schedule */
+          if(MQTTSN_FULL_RECONNECT) {
+            set_state(ST_CONNECTING);
+          }
+        }
+      }
+      if(state != ST_ACTIVE) {
+        continue;
+      }
     }
 
-    /* one request/reply exchange: up to REPLY_ATTEMPTS sends, REPLY_TIMEOUT each */
+    /* one request/reply exchange: up to REPLY_ATTEMPTS sends per broker, REPLY_TIMEOUT each */
     prepare_request();
     got_reply = 0;
-    for(attempt = 1; attempt <= REPLY_ATTEMPTS; attempt++) {
-      if(attempt > 1) {
+    sends = 0;
+    b1_redirect = 0;
+    attempt = 0;
+    while(attempt < REPLY_ATTEMPTS) {
+      attempt++;
+      if(sends > 0) {
         if(tx_buf[1] == MQTTSN_PUBLISH) {
           tx_buf[2] |= MQTTSN_FLAG_DUP;        /* same MsgId and payload (SPEC §3.4) */
           LOG_INFO("%lu sensor %s retx %lu type=PUBLISH attempt=%u msg_id=%u\n",
@@ -231,15 +336,24 @@ PROCESS_THREAD(sensor_process, ev, data)
       }
       sent_at = clock_time();
       simple_udp_sendto(&udp_conn, tx_buf, tx_len, &broker);
+      sends++;
       msg_tx++;
       bytes_tx += tx_len;
       if(expect_type == 0) {
         break;                                 /* QoS 0 PUBLISH: nothing to wait for */
       }
       etimer_set(&timer, REPLY_TIMEOUT);
-      PROCESS_WAIT_EVENT_UNTIL(got_reply || etimer_expired(&timer));
+      PROCESS_WAIT_EVENT_UNTIL(got_reply || etimer_expired(&timer) || redirect_pending);
       if(got_reply) {
         break;
+      }
+      if(redirect_pending) {
+        take_redirect();
+        if(MQTTSN_FULL_RECONNECT) {
+          b1_redirect = 1;                     /* B1: start over at the new broker */
+          break;
+        }
+        attempt = 0;                           /* MIG: resend now, fresh attempts */
       }
     }
 
@@ -249,11 +363,15 @@ PROCESS_THREAD(sensor_process, ev, data)
     if(tx_buf[1] == MQTTSN_PUBLISH) {
       LOG_INFO("%lu sensor %s pub_fail %lu msg_id=%u reason=%s\n",
                now_ms(), client_id, (unsigned long)seq, expect_msg_id,
-               got_reply ? "rejected" : "no_reply");
+               b1_redirect ? "redirect" : got_reply ? "rejected" : "no_reply");
     } else {
       LOG_INFO("%lu sensor %s req_fail - type=%s state=%s reason=%s\n",
                now_ms(), client_id, mqttsn_type_name(tx_buf[1]), state_names[state],
-               got_reply ? "rejected" : "no_reply");
+               b1_redirect ? "redirect" : got_reply ? "rejected" : "no_reply");
+    }
+    if(b1_redirect) {
+      set_state(ST_CONNECTING);                /* no backoff: the new broker is waiting */
+      continue;
     }
     set_state(ST_WAIT_NETWORK);
     etimer_set(&timer, RETRY_BACKOFF);

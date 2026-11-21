@@ -123,6 +123,20 @@ mqttsn_parse(const uint8_t *data, uint16_t len, struct mqttsn_msg *out)
   memset(out, 0, sizeof(*out));
   out->type = data[1];
   switch(out->type) {
+  case MQTTSN_ADVERTISE:             /* 05 | 00 | GwId | Duration(2) */
+    if(len != 5) {
+      return "bad_length";
+    }
+    out->gw_id = data[2];
+    out->duration = get16(&data[3]);
+    return NULL;
+  case MQTTSN_GWINFO:                /* 13 | 02 | GwId | GwAdd(16)  (SPEC §3.4, #D3) */
+    if(len != 19) {
+      return "bad_length";
+    }
+    out->gw_id = data[2];
+    memcpy(out->gw_addr, &data[3], 16);
+    return NULL;
   case MQTTSN_CONNACK:               /* 03 | 05 | ReturnCode */
     if(len != 3) {
       return "bad_length";
@@ -150,6 +164,8 @@ const char *
 mqttsn_type_name(uint8_t type)
 {
   switch(type) {
+  case MQTTSN_ADVERTISE: return "ADVERTISE";
+  case MQTTSN_GWINFO: return "GWINFO";
   case MQTTSN_CONNECT: return "CONNECT";
   case MQTTSN_CONNACK: return "CONNACK";
   case MQTTSN_REGISTER: return "REGISTER";

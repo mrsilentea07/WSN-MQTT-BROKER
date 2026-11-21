@@ -32,8 +32,8 @@ from typing import Callable
 from fog.eventlog import log_event
 from fog.persist import MAX_AGE_S, SnapshotFile
 from fog.mqttsn import (
-    Connack, Connect, DecodeError, Disconnect, Message, Pingreq, Pingresp, Puback, Publish,
-    Regack, Register, ReturnCode, SensorData, decode, encode,
+    Connack, Connect, DecodeError, Disconnect, GwInfo, Message, Pingreq, Pingresp, Puback,
+    Publish, Regack, Register, ReturnCode, SensorData, decode, encode,
 )
 
 Addr = tuple[str, int]
@@ -41,6 +41,9 @@ Send = tuple[bytes, Addr]
 
 DUP_WINDOW = 16           # SPEC §3.7 [TBD: 16]: MsgIds remembered per client
 KEEPALIVE_FACTOR = 1.5    # SPEC §3.7: client is lost after 1.5 x Duration of silence
+ANNOUNCE_TRIES = 5        # #D11: GWINFO sends per client until it shows up here
+ANNOUNCE_RETRY_MS = 2000  # #D11: time between two GWINFO to the same client
+ANNOUNCE_GAP_S = 0.05     # #D11: pacing between GWINFO to different clients (asyncio layer)
 
 
 def wall_ms() -> int:
@@ -122,13 +125,16 @@ def _session_from_dict(cid: str, s: dict) -> ClientSession:
 
 class Broker:
     def __init__(self, node: str, gw_id: int, subscriber: Addr | None,
-                 clock: Callable[[], int] = wall_ms, dup_window: int = DUP_WINDOW):
+                 clock: Callable[[], int] = wall_ms, dup_window: int = DUP_WINDOW,
+                 gw_addr: str | None = None):
         self.node = node
+        self.gw_addr = gw_addr                                 # own IPv6, sent in GWINFO
         self.dup_window = dup_window
         self.subscriber = subscriber
         self.clock = clock
         self.state = BrokerState(gw_id=gw_id)
         self._by_addr: dict[Addr, str] = {}                    # (addr, port) -> client_id
+        self._announcing: dict[str, tuple[int, int]] = {}      # client_id -> (sent, next_ms)
 
     # -- helpers -----------------------------------------------------------
     def _log(self, event: str, seq: int | None = None, **fields: object) -> None:
@@ -164,6 +170,7 @@ class Broker:
         if client.state == "LOST":
             self._log("drop", reason="client_lost", client=client.client_id)
             return []
+        self._arrived(client.client_id)
         client.last_seen_ms = self.clock()
         client.stats["rx"] += 1
 
@@ -199,6 +206,47 @@ class Broker:
         self._by_addr = {(c.addr, c.port): cid for cid, c in state.clients.items()}
         self._log("state_import", version=state.version, clients=len(state.clients))
 
+    def announce(self, client_ids: list[str] | None = None) -> list[Send]:
+        """Unicast GWINFO "I am your broker now" to ACTIVE clients (SPEC §3.5, #D3)."""
+        if self.gw_addr is None:
+            raise ValueError("announce needs gw_addr (env GW_ADDR)")
+        ids = list(self.state.clients) if client_ids is None else client_ids
+        now = self.clock()
+        sends = []
+        for cid in ids:
+            c = self.state.clients[cid]
+            if c.state == "ACTIVE":
+                sends.append(self._gwinfo(c))
+                self._announcing[cid] = (1, now + ANNOUNCE_RETRY_MS)
+        self._log("announce", gw_addr=self.gw_addr, clients=len(sends))
+        return sends
+
+    def announce_due(self) -> list[Send]:
+        """GWINFO again to announced clients not heard from yet (#D11). Call every tick."""
+        now = self.clock()
+        sends = []
+        for cid, (sent, next_ms) in list(self._announcing.items()):
+            c = self.state.clients.get(cid)
+            if c is None or c.state != "ACTIVE":
+                del self._announcing[cid]
+            elif now >= next_ms:
+                if sent >= ANNOUNCE_TRIES:
+                    del self._announcing[cid]
+                    self._log("announce_fail", client=cid, tries=sent)
+                else:
+                    sends.append(self._gwinfo(c))
+                    self._announcing[cid] = (sent + 1, now + ANNOUNCE_RETRY_MS)
+        return sends
+
+    def _gwinfo(self, c: ClientSession) -> Send:
+        return self._reply(GwInfo(self.state.gw_id, self.gw_addr), (c.addr, c.port), c)
+
+    def _arrived(self, cid: str) -> None:
+        """First message of an announced client: the redirect worked."""
+        entry = self._announcing.pop(cid, None)
+        if entry is not None:
+            self._log("announce_ok", client=cid, tries=entry[0])
+
     def touch_all(self) -> None:
         """Give every client a fresh keep-alive window (after this broker was down)."""
         now = self.clock()
@@ -215,6 +263,7 @@ class Broker:
             session.topics = old.topics
         self.state.clients[msg.client_id] = session
         self._by_addr[addr] = msg.client_id
+        self._arrived(msg.client_id)
         self._changed()
         session.stats["rx"] += 1
         return [self._reply(Connack(ReturnCode.ACCEPTED), addr, session)]
@@ -318,14 +367,26 @@ async def serve(broker: Broker, host: str = "::", port: int = 1884) -> asyncio.D
     return transport
 
 
+async def send_paced(transport: asyncio.DatagramTransport, sends: list[Send],
+                     gap_s: float = ANNOUNCE_GAP_S) -> None:
+    """Send datagrams gap_s apart: a burst towards the WSN loses packets (#D11)."""
+    for i, (out, dst) in enumerate(sends):
+        if i:
+            await asyncio.sleep(gap_s)
+        transport.sendto(out, dst)
+
+
 async def run_ticker(broker: Broker, period_s: float = 1.0,
-                     on_tick: Callable[[], object] | None = None) -> None:
-    """Call broker.tick() (keep-alive supervision) and then on_tick() every period_s."""
+                     on_tick: Callable[[], object] | None = None,
+                     transport: asyncio.DatagramTransport | None = None) -> None:
+    """Every period_s: broker.tick() (keep-alive), on_tick(), GWINFO retries (#D11)."""
     while True:
         await asyncio.sleep(period_s)
         broker.tick()
         if on_tick is not None:
             on_tick()
+        if transport is not None:
+            await send_paced(transport, broker.announce_due())
 
 
 async def main() -> None:
@@ -335,22 +396,25 @@ async def main() -> None:
     sub = (os.environ.get("SUBSCRIBER_ADDR", "fd01::30"),
            int(os.environ.get("SUBSCRIBER_PORT", "1885")))
     snap_path = os.environ.get("SNAPSHOT_FILE", "")
-    broker = Broker(node, gw_id, sub)
+    broker = Broker(node, gw_id, sub, gw_addr=os.environ.get("GW_ADDR") or None)
     snap = None
     if snap_path:
         snap = SnapshotFile(broker, snap_path,
                             float(os.environ.get("SNAPSHOT_MAX_AGE_S", MAX_AGE_S)))
         snap.restore()
-    await serve(broker, port=port)
+    transport = await serve(broker, port=port)
     log_event("broker", node, "start", gw_id=gw_id, port=port,
               subscriber=f"[{sub[0]}]:{sub[1]}", snapshot=snap_path or "-")
+    if snap and snap.from_gw is not None and broker.gw_addr:
+        # the restored state came from another broker: its clients must switch to us
+        await send_paced(transport, broker.announce())
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):    # docker stop sends SIGTERM
         loop.add_signal_handler(sig, stop.set)
     ticker = asyncio.create_task(
-        run_ticker(broker, on_tick=snap.save_if_due if snap else None))
+        run_ticker(broker, on_tick=snap.save_if_due if snap else None, transport=transport))
     await stop.wait()
     ticker.cancel()
     if snap:

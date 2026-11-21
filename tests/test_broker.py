@@ -9,9 +9,9 @@ import json
 
 import pytest
 
-from fog.broker import DUP_WINDOW, Broker, serve
+from fog.broker import ANNOUNCE_RETRY_MS, ANNOUNCE_TRIES, DUP_WINDOW, Broker, serve
 from fog.mqttsn import (
-    Connack, Connect, Disconnect, Flags, Pingreq, Pingresp, Puback, Publish, Regack,
+    Connack, Connect, Disconnect, Flags, GwInfo, Pingreq, Pingresp, Puback, Publish, Regack,
     Register, ReturnCode, SensorData, decode, encode,
 )
 from loadgen.fake_sensor import FakeSensor, SensorConfig
@@ -352,6 +352,66 @@ def test_export_and_import_are_logged(capsys):
     make_broker().import_state(a.export_state())
     out = capsys.readouterr().out
     assert "state_export" in out and "state_import" in out
+
+
+# --- redirect: GWINFO "I am your broker now" (SPEC §3.5) ---------------------
+
+def test_announce_sends_gwinfo_to_active_clients():
+    b = Broker("fog-b", 2, SUB, clock=lambda: 2000, gw_addr="fd01::11")
+    b.import_state(busy_broker().export_state())
+    b.state.clients["n3"].state = "LOST"
+    out = b.announce()
+    assert [(decode(d), dst) for d, dst in out] == [(GwInfo(2, "fd01::11"), S2)]
+    assert len(out[0][0]) == 19                           # Len | 02 | GwId | GwAdd(16)
+    assert b.state.clients["n2"].stats["tx"] >= 1
+
+
+def test_announce_selected_clients_only():
+    b = Broker("fog-b", 2, SUB, gw_addr="fd01::11")
+    b.import_state(busy_broker().export_state())
+    assert [dst for _, dst in b.announce(["n3"])] == [S3]
+
+
+def test_announce_retries_until_client_shows_up(capsys):
+    t = [2000]
+    b = Broker("fog-b", 2, SUB, clock=lambda: t[0], gw_addr="fd01::11")
+    b.import_state(busy_broker().export_state())
+    assert len(b.announce()) == 2                         # n2, n3
+    assert b.announce_due() == []                         # retry not due yet
+    t[0] += ANNOUNCE_RETRY_MS
+    assert sorted(dst for _, dst in b.announce_due()) == sorted([S2, S3])
+    send(b, Publish(1, 103, payload(2, 103)), S2)         # n2 arrived at fog-b
+    assert "announce_ok - client=n2 tries=2" in capsys.readouterr().out
+    t[0] += ANNOUNCE_RETRY_MS
+    assert [dst for _, dst in b.announce_due()] == [S3]   # only n3 is still missing
+
+
+def test_announce_gives_up_after_max_tries(capsys):
+    t = [2000]
+    b = Broker("fog-b", 2, SUB, clock=lambda: t[0], gw_addr="fd01::11")
+    b.import_state(busy_broker().export_state())
+    sent = len(b.announce(["n3"]))
+    for _ in range(ANNOUNCE_TRIES + 2):
+        t[0] += ANNOUNCE_RETRY_MS
+        sent += len(b.announce_due())
+    assert sent == ANNOUNCE_TRIES
+    assert f"announce_fail - client=n3 tries={ANNOUNCE_TRIES}" in capsys.readouterr().out
+
+
+def test_announce_stops_for_reconnect_or_disconnect():
+    t = [2000]
+    b = Broker("fog-b", 2, SUB, clock=lambda: t[0], gw_addr="fd01::11")
+    b.import_state(busy_broker().export_state())
+    b.announce()
+    send(b, Connect("n2"), S2)                            # B1-style reconnect also counts
+    send(b, Disconnect(), S3)
+    t[0] += ANNOUNCE_RETRY_MS
+    assert b.announce_due() == []
+
+
+def test_announce_without_gw_addr_raises():
+    with pytest.raises(ValueError):
+        busy_broker().announce()
 
 
 # --- end to end over UDP ---------------------------------------------------

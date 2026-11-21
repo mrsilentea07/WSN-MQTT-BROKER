@@ -52,6 +52,7 @@ services:
       # a 0x0a as a text line and drops them, which corrupts IPv6 packets with payload
       # length 10 (e.g. MQTT-SN PINGREQ/DISCONNECT) and kills tunslip6. See DECISIONS #D8.
       TUNSLIP6_FLAGS: ${TUNSLIP6_FLAGS:--v1}
+      FULL_RECONNECT: ${FULL_RECONNECT:-0}   # sensors: 0 = MIG (keep session on GWINFO), 1 = B1
       DISPLAY: ${DISPLAY:-:0}
       LOCAL_UID: ${LOCAL_UID:-1000}
       LOCAL_GID: ${LOCAL_GID:-1000}
@@ -79,6 +80,7 @@ services:
     environment:
       <<: *python-env
       GW_ID: "1"
+      GW_ADDR: "fd01::10"                                        # sent in GWINFO (SPEC §3.5)
       SNAPSHOT_FILE: ${SNAPSHOT_FILE-/state/broker.json}   # survives restarts (#D10); "" = off
     volumes:
       - ..:/app:ro
@@ -94,6 +96,7 @@ services:
     environment:
       <<: *python-env
       GW_ID: "2"
+      GW_ADDR: "fd01::11"                                        # sent in GWINFO (SPEC §3.5)
       SNAPSHOT_FILE: ${SNAPSHOT_FILE-/state/broker.json}   # survives restarts (#D10); "" = off
     volumes:
       - ..:/app:ro

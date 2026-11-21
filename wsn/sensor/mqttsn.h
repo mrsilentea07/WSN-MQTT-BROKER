@@ -35,6 +35,9 @@ struct mqttsn_msg {
   uint8_t return_code;
   uint16_t topic_id;
   uint16_t msg_id;
+  uint8_t gw_id;           /* GWINFO, ADVERTISE */
+  uint16_t duration;       /* ADVERTISE: seconds until the next one (unused for now) */
+  uint8_t gw_addr[16];     /* GWINFO: IPv6 of the new broker, network order (#D3) */
 };
 
 /* Builders: return the message length, or 0 if it does not fit in `size`. */

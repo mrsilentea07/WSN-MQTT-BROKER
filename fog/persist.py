@@ -6,6 +6,8 @@ The broker keeps its SPEC §4 snapshot in SNAPSHOT_FILE:
 - restored at start only if the file is younger than MAX_AGE_S. An older file belongs to
   an earlier run: the sensors gave up on those sessions long ago (3 x 2 s, SPEC §3.4).
 After a restore every client gets a fresh keep-alive window (the broker was down, not them).
+A snapshot written by another broker (other gw_id) is an offline migration: after the start
+the broker sends GWINFO to those clients (SPEC §3.5), see fog.broker.main.
 """
 
 from __future__ import annotations
@@ -58,6 +60,7 @@ class SnapshotFile:
         self.clock = clock
         self.saved_version: int | None = None
         self.saved_at = 0.0
+        self.from_gw: int | None = None    # gw_id of another broker whose state we restored
 
     def _log(self, event: str, **fields: object) -> None:
         log_event("broker", self.broker.node, event, None, **fields)
@@ -73,14 +76,18 @@ class SnapshotFile:
                 outcome, detail = "stale", {"age_s": round(age_s, 1)}
             else:
                 try:
-                    self.broker.import_state(load(self.path))
+                    snap = load(self.path)
+                    self.broker.import_state(snap)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                     outcome, detail = "bad", {"error": type(e).__name__}
                 else:
                     self.broker.touch_all()
+                    if snap["gw_id"] != self.broker.state.gw_id:
+                        self.from_gw = snap["gw_id"]
                     outcome, detail = "restored", {
                         "age_s": round(age_s, 1), "version": self.broker.state.version,
-                        "clients": len(self.broker.state.clients)}
+                        "clients": len(self.broker.state.clients),
+                        "from_gw": self.from_gw if self.from_gw is not None else "-"}
         self._log("state_restore", outcome=outcome, **detail)
         self.saved_version = self.broker.state.version if outcome == "restored" else None
         self.saved_at = self.clock()
