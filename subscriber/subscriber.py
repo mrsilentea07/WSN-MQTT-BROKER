@@ -21,7 +21,7 @@ import os
 import socket
 from collections.abc import Callable
 
-from fog.eventlog import format_event
+from fog.eventlog import LineSink, format_event  # LineSink re-exported for callers
 from fog.mqttsn import DecodeError, SensorData
 
 NODE = "subscriber"          # 3rd log column: who writes the line
@@ -49,26 +49,6 @@ def handle(datagram: bytes, *, ts_ms: int | None = None) -> str:
 # ---------------------------------------------------------------------------
 # asyncio UDP layer
 # ---------------------------------------------------------------------------
-
-class LineSink:
-    """Writes each log line to stdout (docker logs) and appends it to a file."""
-
-    def __init__(self, path: str | None):
-        self.file = None
-        if path:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            self.file = open(path, "a", buffering=1, encoding="utf-8")  # line-buffered
-
-    def __call__(self, line: str) -> None:
-        print(line, flush=True)
-        if self.file:
-            self.file.write(line + "\n")
-
-    def close(self) -> None:
-        if self.file:
-            self.file.close()
-            self.file = None
-
 
 class SubscriberProtocol(asyncio.DatagramProtocol):
     def __init__(self, sink: Callable[[str], None]):

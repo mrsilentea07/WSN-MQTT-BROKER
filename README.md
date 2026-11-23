@@ -8,9 +8,10 @@
 
 | Container | IPv6 | Τι τρέχει |
 |---|---|---|
-| `cooja` | `fd01::2` | Cooja (`day2.csc`: border router + motes 2–3) + `tunslip6` → `tun0` `fd00::1`. Router WSN ↔ Docker |
-| `fog-a` / `fog-b` | `fd01::10` / `::11` | MQTT-SN broker (`python -m fog.broker`, UDP 1884), route `fd00::/64 via fd01::2` |
-| `subscriber` | `fd01::30` | (ακόμα χωρίς πρόγραμμα, παραλαμβάνει στη UDP 1885) |
+| `cooja` | `fd01::2` | Cooja (default `wsn/sim/m2-5sensors.csc`: border router + 5 αισθητήρες) + `tunslip6` → `tun0` `fd00::1`. Router WSN ↔ Docker |
+| `fog-a` / `fog-b` | `fd01::10` / `::11` | MQTT-SN broker + agent (`python -m fog.broker`, UDP 1884, HTTP 8000), route `fd00::/64 via fd01::2` |
+| `controller` | `fd01::20` | Controller (`python -m controller.controller`): `/metrics` κάθε 1 s, αποφάσεις migration (SPEC §7) |
+| `subscriber` | `fd01::30` | Subscriber/logger (`python -m subscriber.subscriber`, UDP 1885) |
 
 Δίκτυα: WSN `fd00::/64` (στο Cooja), Docker network `wsnfog` `fd01::/64`.
 
@@ -43,6 +44,14 @@ PUBLISH_QOS=0 docker compose -f docker/compose.yaml up -d      # αισθητή�
 FULL_RECONNECT=1 docker compose -f docker/compose.yaml up -d   # B1: πλήρες reconnect σε GWINFO (default 0 = MIG)
 TUN_PACE_MS=0 docker compose -f docker/compose.yaml up -d      # χωρίς pacing στο tun0 (default 20, #D12)
 CSC=/home/user/wsn-mqtt/wsn/day2-border-router/day2.csc docker compose -f docker/compose.yaml up -d   # άλλη τοπολογία
+CSC=/home/user/wsn-mqtt/wsn/sim/gen/n25-s1.csc docker compose -f docker/compose.yaml up -d       # 25 αισθητήρες
+
+# Νέα τοπολογία: N αισθητήρες σε τυχαίες θέσεις με seed (πάντα συνδεδεμένη), real time,
+# προαιρετική διάρκεια (μετά η Cooja τελειώνει μόνη της και το container βγαίνει με 0)
+python3 -m wsn.tools.gen_topology -n 25 --seed 2 --duration 600     # -> wsn/sim/gen/n25-s2.csc
+
+# Controller: B0 (default) μόνο καταγράφει, MIG στέλνει POST /migrate στην πηγή (#D14)
+CTRL_MODE=MIG HIGH=70 LOW=40 N_SAMPLES=3 COOLDOWN_S=30 docker compose -f docker/compose.yaml up -d
 
 # Μόνο η πλευρά Fog, χωρίς Cooja (ανάπτυξη broker με τον ψεύτικο αισθητήρα)
 docker compose -f docker/compose.yaml up -d --no-deps fog-a subscriber
@@ -58,6 +67,7 @@ docker exec subscriber python /app/loadgen/fake_sensor.py --broker fd01::10 --co
 | Κατάσταση / health | `docker compose -f docker/compose.yaml ps` |
 | Φόρτος brokers (`/metrics`, SPEC §6) | `docker exec subscriber python -m fog.watch fd01::10 fd01::11` |
 | Τεχνητό κόστος ανά μήνυμα (#D13) | `docker exec subscriber python -m fog.watch --set 20 fd01::10` |
+| Αποφάσεις controller | `grep -v " sample " logs/controller.log` (όλα: `tail -f logs/controller.log`) |
 
 ## Tests (pytest)
 ```bash

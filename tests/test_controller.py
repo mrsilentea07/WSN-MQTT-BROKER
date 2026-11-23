@@ -1,0 +1,224 @@
+"""Tests for controller.controller (SPEC §7)."""
+
+import asyncio
+
+import pytest
+
+from controller.controller import (Controller, Params, fetch_metrics, parse_nodes,
+                                   request_migration, run)
+from fog.agent import serve_http
+from fog.eventlog import format_event
+
+NODES = {"fog-a": "fd01::10", "fog-b": "fd01::11", "fog-c": "fd01::12"}
+
+
+class Rec:
+    """Collects emitted events as (event, fields) and checks they format as SPEC §8 lines."""
+
+    def __init__(self):
+        self.events: list[tuple[str, dict]] = []
+
+    def __call__(self, event: str, **fields: object) -> None:
+        format_event("controller", "ctrl", event, **fields)
+        self.events.append((event, fields))
+
+    def named(self, event: str) -> list[dict]:
+        return [f for e, f in self.events if e == event]
+
+
+def m(cpu: float, clients: int = 5, **extra) -> dict:
+    return {"cpu_pct": cpu, "busy_pct": extra.pop("busy", 0.0), "clients": clients,
+            "queue_len": 0, **extra}
+
+
+def make(**kw) -> tuple[Controller, Rec]:
+    rec = Rec()
+    nodes = kw.pop("nodes", NODES)
+    return Controller(nodes, Params(**kw), rec), rec
+
+
+def test_parse_nodes():
+    assert parse_nodes(" fog-a=fd01::10 , fog-b=fd01::11,") == {"fog-a": "fd01::10",
+                                                               "fog-b": "fd01::11"}
+    for bad in ("fog-a", "fog-a=fd01::10", "=fd01::10,fog-b=x", "fog-a=,fog-b=x"):
+        with pytest.raises(ValueError):
+            parse_nodes(bad)
+
+
+def test_params_validation_and_env():
+    with pytest.raises(ValueError):
+        Params(high=40, low=40)
+    with pytest.raises(ValueError):
+        Params(n_samples=0)
+    with pytest.raises(ValueError):
+        Params(mode="XX")
+    p = Params.from_env({"HIGH": "80", "LOW": "30", "N_SAMPLES": "5", "COOLDOWN_S": "10",
+                         "LOAD_METRIC": "busy_pct", "CTRL_MODE": "mig"})
+    assert (p.high, p.low, p.n_samples, p.cooldown_s, p.metric, p.mode) == \
+        (80, 30, 5, 10, "busy_pct", "MIG")
+    assert Params.from_env({}) == Params()            # SPEC §7 defaults
+
+
+def test_decides_after_n_consecutive_samples_to_least_loaded():
+    c, rec = make()
+    samples = {"fog-a": m(90), "fog-b": m(30), "fog-c": m(10)}
+    assert c.step(samples, 0) is None
+    assert c.step(samples, 1) is None
+    d = c.step(samples, 2)
+    assert d is not None and (d.src, d.dst, d.dst_addr) == ("fog-a", "fog-c", "fd01::12")
+    assert d.clients == "all" and d.load == 90 and d.dst_load == 10
+    [dec] = rec.named("decide")
+    assert dec["action"] == "none" and dec["mode"] == "B0" and dec["mig_id"] == d.mig_id
+    assert len(rec.named("sample")) == 9 and rec.named("sample")[0]["over"] == 1
+
+
+def test_count_restarts_on_a_low_sample():
+    c, _ = make()
+    hi, lo = {"fog-a": m(90), "fog-b": m(10)}, {"fog-a": m(60), "fog-b": m(10)}
+    for t, s in enumerate([hi, hi, lo, hi, hi]):
+        assert c.step(s, t) is None
+    assert c.step(hi, 5) is not None
+
+
+def test_load_equal_to_high_is_not_over():
+    c, _ = make(n_samples=1)
+    assert c.step({"fog-a": m(70), "fog-b": m(0)}, 0) is None
+    assert c.step({"fog-a": m(70.1), "fog-b": m(0)}, 1) is not None
+
+
+def test_no_target_below_low_logged_once_per_episode():
+    c, rec = make(n_samples=1)
+    s = {"fog-a": m(90), "fog-b": m(40), "fog-c": m(55)}   # LOW=40 is strict
+    for t in range(4):
+        assert c.step(s, t) is None
+    assert len(rec.named("no_target")) == 1
+    c.step({"fog-a": m(20), "fog-b": m(40), "fog-c": m(55)}, 4)       # episode ends
+    c.step(s, 5)
+    assert len(rec.named("no_target")) == 2
+
+
+def test_no_clients_means_nothing_to_move():
+    c, rec = make(n_samples=1)
+    assert c.step({"fog-a": m(95, clients=0), "fog-b": m(5)}, 0) is None
+    assert rec.named("no_clients")[0]["src"] == "fog-a"
+
+
+def test_cooldown_blocks_then_needs_fresh_samples():
+    c, rec = make(n_samples=2, cooldown_s=30)
+    s = {"fog-a": m(90), "fog-b": m(10)}
+    c.step(s, 0)
+    assert c.step(s, 1) is not None
+    for t in range(2, 31):                         # 2..30: inside cooldown (until 31)
+        assert c.step(s, t) is None
+    assert len(rec.named("cooldown")) == 1
+    assert rec.named("cooldown")[0]["src"] == "fog-a"
+    d = c.step(s, 31)
+    assert d is not None                           # counted 29 samples during cooldown
+
+
+def test_counts_restart_after_decision():
+    c, _ = make(n_samples=2, cooldown_s=0)
+    s = {"fog-a": m(90), "fog-b": m(10)}
+    c.step(s, 0)
+    assert c.step(s, 1) is not None
+    assert c.step(s, 2) is None                    # needs 2 fresh samples again
+    assert c.step(s, 3) is not None
+
+
+def test_most_loaded_overloaded_node_is_the_source():
+    c, _ = make(n_samples=1)
+    d = c.step({"fog-a": m(80), "fog-b": m(95), "fog-c": m(5)}, 0)
+    assert (d.src, d.dst) == ("fog-b", "fog-c")
+
+
+def test_unreachable_node_resets_and_is_never_a_target():
+    c, rec = make(n_samples=2)
+    c.step({"fog-a": m(90), "fog-b": None, "fog-c": m(60)}, 0)
+    c.step({"fog-a": None, "fog-b": None, "fog-c": m(60)}, 1)      # resets fog-a
+    assert c.step({"fog-a": m(90), "fog-b": None, "fog-c": m(60)}, 2) is None
+    assert c.step({"fog-a": m(90), "fog-b": None, "fog-c": m(60)}, 3) is None  # no target
+    assert rec.named("no_target")
+    errs = {f.get("error") for f in rec.named("sample")}
+    assert "unreachable" in errs
+
+
+def test_other_metric_and_missing_metric():
+    c, rec = make(n_samples=1, metric="busy_pct")
+    d = c.step({"fog-a": m(10, busy=99), "fog-b": m(99, busy=1)}, 0)
+    assert (d.src, d.dst) == ("fog-a", "fog-b")
+    c2, rec2 = make(n_samples=1, metric="nope")
+    assert c2.step({"fog-a": m(99), "fog-b": m(1)}, 0) is None
+    assert rec2.named("sample")[0]["error"] == "no_metric"
+
+
+# ---------------------------------------------------------------------------
+# HTTP layer against a real agent server on ::1
+# ---------------------------------------------------------------------------
+
+def test_fetch_metrics_and_unreachable():
+    async def go():
+        routes = {("GET", "/metrics"): lambda b: (200, m(42))}
+        srv = await serve_http(routes, host="::1", port=0)
+        port = srv.sockets[0].getsockname()[1]
+        got = await fetch_metrics({"fog-a": "::1", "fog-b": "::1"}, port, 1.0)
+        srv.close()
+        await srv.wait_closed()
+        gone = await fetch_metrics({"fog-a": "::1"}, port, 0.5)
+        return got, gone
+    got, gone = asyncio.run(go())
+    assert got["fog-a"]["cpu_pct"] == 42 and got["fog-b"]["clients"] == 5
+    assert gone == {"fog-a": None}
+
+
+def test_request_migration_accepted_and_not_implemented():
+    async def go():
+        seen = []
+
+        def migrate(body):
+            seen.append(body)
+            return 200, {"accepted": True}
+        rec = Rec()
+        srv = await serve_http({("POST", "/migrate"): migrate}, host="::1", port=0)
+        port = srv.sockets[0].getsockname()[1]
+        c = Controller({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=1), rec)
+        d = c.step({"fog-a": m(90), "fog-b": m(1)}, 0)
+        await request_migration(d, port, 1.0, rec)
+        srv.close()
+        await srv.wait_closed()
+        srv2 = await serve_http({("GET", "/health"): lambda b: (200, {})}, host="::1", port=0)
+        port2 = srv2.sockets[0].getsockname()[1]
+        await request_migration(d, port2, 1.0, rec)           # agent without /migrate
+        srv2.close()
+        await srv2.wait_closed()
+        return seen, rec, d
+    seen, rec, d = asyncio.run(go())
+    assert seen == [{"mig_id": d.mig_id, "dst": "::1", "clients": "all"}]
+    ok, missing = rec.named("migrate_req")
+    assert (ok["status"], ok["accepted"]) == (200, 1)
+    assert (missing["status"], missing["accepted"], missing["error"]) == (404, 0, "not_found")
+
+
+def test_run_loop_mig_mode_with_fake_metrics():
+    async def go():
+        calls = []
+
+        def migrate(body):
+            calls.append(body)
+            return 200, {"accepted": True}
+        srv = await serve_http({("POST", "/migrate"): migrate}, host="::1", port=0)
+        port = srv.sockets[0].getsockname()[1]
+        loads = iter([90, 90, 90, 90, 90, 90])
+
+        async def fake_fetch(nodes, _port, _timeout):
+            return {"fog-a": m(next(loads)), "fog-b": m(5)}
+        rec = Rec()
+        await run({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=2, cooldown_s=60,
+                  mode="MIG"), rec, port=port, period_s=0.01, rounds=6, fetch=fake_fetch)
+        srv.close()
+        await srv.wait_closed()
+        return calls, rec
+    calls, rec = asyncio.run(go())
+    assert len(rec.named("decide")) == 1 and len(calls) == 1
+    assert rec.named("decide")[0]["action"] == "migrate"
+    assert rec.named("migrate_req")[0]["accepted"] == 1
+    assert len(rec.named("sample")) == 12

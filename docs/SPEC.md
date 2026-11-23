@@ -318,13 +318,20 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 
 ## 7. Controller
 
-- Δειγματοληψία `/metrics` κάθε **1 s**.
-- Μετρική φόρτου **[TBD]**: `cpu_pct` (εναλλακτικά `busy_pct` ή `proc_latency_ms_p95`, #D13).
-- Απόφαση: migration αν ο φόρτος > **HIGH = 70** για **N = 3** συνεχόμενα δείγματα και υπάρχει
-  προορισμός με φόρτο < **LOW = 40**.
-- Cooldown **30 s** μετά από κάθε migration (για τον ίδιο κόμβο και συνολικά), ώστε να μη γίνεται ping-pong.
-- Επιλογή προορισμού: ο fog node με τον μικρότερο φόρτο.
-- Mode `B0`: ο controller μόνο καταγράφει, δεν κάνει migration.
+`controller/controller.py`, container `controller` (`fd01::20`). Ρυθμίσεις με env (#D14).
+
+- Δειγματοληψία `/metrics` όλων των fog nodes κάθε **1 s** (σταθερό πλέγμα χρόνου, παράλληλα,
+  timeout 0,8 s ανά node).
+- Μετρική φόρτου: **`cpu_pct`** (`LOAD_METRIC`, εναλλακτικά `busy_pct` ή `proc_latency_ms_p95`, #D14).
+- Υπερφόρτωση: φόρτος > **HIGH = 70** για **N = 3** συνεχόμενα δείγματα. Ένα δείγμα ≤ HIGH ή ένα
+  δείγμα που λείπει (agent δεν απαντά) μηδενίζει τη μέτρηση.
+- Πηγή: ο υπερφορτωμένος node με τον μεγαλύτερο φόρτο που έχει ACTIVE clients.
+- Προορισμός: ο node (που απάντησε σε αυτόν τον γύρο) με τον μικρότερο φόρτο, μόνο αν < **LOW = 40**.
+- Μετά από απόφαση: **cooldown 30 s** για όλους τους nodes και μηδενισμός όλων των μετρήσεων,
+  ώστε να μη γίνεται ping-pong.
+- Migration όλων των clients της πηγής (`"clients": "all"`)· μερικό migration [TBD μετά το M4].
+- Modes (`CTRL_MODE`): `B0`/`B1` = μόνο καταγραφή (`decide ... action=none`), `MIG` = `POST /migrate`
+  στον agent της πηγής (§5.2).
 
 ---
 
@@ -349,7 +356,7 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover from= to= reason=`, `pingreq`, `pingresp rtt_ms=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
 | broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd` |
 | agent | `mig_start`, `mig_phase phase=`, `mig_done downtime_ms= size_bytes=`, `mig_abort reason=` |
-| controller | `sample node= load=`, `decide src= dst=`, `cooldown` |
+| controller | `sample node= load=` (+ τα πεδία του `/metrics`), `decide src= dst= load= dst_load= mig_id= action=`, `cooldown src=`, `no_target src=`, `no_clients src=`, `migrate_req src= dst= mig_id= status= accepted=` |
 | subscriber | `recv node= seq= via=` |
 | runner | `sync sim_ms= wall_ms=`, `run_start`, `load_start`, `run_end` |
 

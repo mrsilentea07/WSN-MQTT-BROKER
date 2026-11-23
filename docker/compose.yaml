@@ -1,5 +1,6 @@
 # Full stack on the wsnfog IPv6 network: cooja (router to the WSN fd00::/64),
-# fog-a, fog-b, subscriber. Addresses are fixed by SPEC §2. See README.md.
+# fog-a, fog-b, controller, subscriber. Addresses are fixed by SPEC §2. See README.md.
+#   CSC=/home/user/wsn-mqtt/wsn/sim/gen/n25-s1.csc docker compose ... up -d   # other topology
 #   docker compose -f docker/compose.yaml up -d                 # headless (default)
 #   xhost +local:docker && COOJA_GUI=1 DISPLAY=:1 docker compose -f docker/compose.yaml up -d
 #   docker compose -f docker/compose.yaml up -d --no-deps fog-a # fog side without Cooja
@@ -109,6 +110,32 @@ services:
     networks:
       wsnfog:
         ipv6_address: fd01::11
+
+  controller:
+    <<: *python-node
+    container_name: controller
+    hostname: controller
+    command: ["python", "-m", "controller.controller"]   # reads /metrics every 1 s (SPEC §7)
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"        # logs/controller.log owned by you
+    environment:
+      <<: *python-env
+      NODES: "fog-a=fd01::10,fog-b=fd01::11"
+      CTRL_MODE: ${CTRL_MODE:-B0}          # B0/B1 = log only, MIG = POST /migrate (SPEC §5.2)
+      LOAD_METRIC: ${LOAD_METRIC:-cpu_pct} # #D14
+      HIGH: ${HIGH:-70}
+      LOW: ${LOW:-40}
+      N_SAMPLES: ${N_SAMPLES:-3}
+      COOLDOWN_S: ${COOLDOWN_S:-30}
+      LOG_FILE: logs/controller.log
+    volumes:
+      - ..:/app:ro
+      - ../logs:/app/logs                                # writable: logs/controller.log
+    depends_on:
+      - fog-a
+      - fog-b
+    networks:
+      wsnfog:
+        ipv6_address: fd01::20
 
   subscriber:
     <<: *python-node

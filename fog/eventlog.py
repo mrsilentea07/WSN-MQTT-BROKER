@@ -13,6 +13,7 @@ Lines go to stdout so `docker logs` and the experiment runner capture them.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 
@@ -56,3 +57,23 @@ def log_event(component: str, node: str, event: str, seq: int | None = None, /,
               **fields: object) -> None:
     """Print one SPEC §8 log line to stdout (flushed, so containers show it at once)."""
     print(format_event(component, node, event, seq, **fields), file=sys.stdout, flush=True)
+
+
+class LineSink:
+    """Writes each log line to stdout (docker logs) and appends it to a file."""
+
+    def __init__(self, path: str | None):
+        self.file = None
+        if path:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            self.file = open(path, "a", buffering=1, encoding="utf-8")  # line-buffered
+
+    def __call__(self, line: str) -> None:
+        print(line, flush=True)
+        if self.file:
+            self.file.write(line + "\n")
+
+    def close(self) -> None:
+        if self.file:
+            self.file.close()
+            self.file = None
