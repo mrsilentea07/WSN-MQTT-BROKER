@@ -5,7 +5,8 @@
 #   (3) wait for port 60001
 #   (4) start tunslip6 -> tun0 with fd00::1/64
 #   (5) pace packets into the WSN on tun0 (DECISIONS #D12)
-# If Cooja or tunslip6 exits, the script (and the container) exits too.
+# If Cooja or tunslip6 exits, the script (and the container) exits too: 0 when the
+# simulation reached its duration, 1 otherwise.
 set -euo pipefail
 
 CSC="${CSC:-/home/user/wsn-mqtt/wsn/day2-border-router/day2.csc}"
@@ -53,6 +54,7 @@ done
 echo "[cooja-start] port 60001 open, starting tunslip6"
 # TUNSLIP6_FLAGS: extra tunslip6 options; compose sets -v1 (DECISIONS #D8). Others: -v5 = hex dump
 make -C "$BR_DIR" TARGET=cooja connect-router-cooja PREFIX="${TUNSLIP6_FLAGS:-} fd00::1/64" &
+TUN_PID=$!
 
 # (5) Two packets that reach the border router back to back over SLIP collide in its buffer:
 # the first is lost and the second is delivered twice (DECISIONS #D12). netem slot lets at
@@ -67,6 +69,26 @@ if [ "$TUN_PACE_MS" != 0 ]; then
   fi
 fi
 
-wait -n
-echo "[cooja-start] Cooja or tunslip6 exited, stopping"
+# A .csc with a duration (wsn/tools/gen_topology.py --duration) ends with Cooja exiting 0
+# ("TEST OK"); tunslip6 then loses its socket. That is a normal end: exit 0. Anything else
+# (Cooja fails, or tunslip6 dies while Cooja runs) is an error.
+set +e
+wait -n -p FIRST "$COOJA_PID" "$TUN_PID"
+rc=$?
+if [ "$FIRST" = "$TUN_PID" ]; then
+  # tunslip6 may notice the closed socket before the JVM has fully exited: give Cooja 10 s.
+  for _ in $(seq 1 20); do kill -0 "$COOJA_PID" 2>/dev/null || break; sleep 0.5; done
+  if kill -0 "$COOJA_PID" 2>/dev/null; then
+    echo "[cooja-start] tunslip6 exited (rc=$rc) while Cooja runs, stopping"
+    exit 1
+  fi
+  wait "$COOJA_PID"
+  rc=$?
+fi
+if [ "$rc" = 0 ]; then
+  echo "[cooja-start] simulation finished (duration reached)"
+  kill "$TUN_PID" 2>/dev/null
+  exit 0
+fi
+echo "[cooja-start] Cooja exited (rc=$rc), stopping"
 exit 1
