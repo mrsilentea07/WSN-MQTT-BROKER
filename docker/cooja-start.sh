@@ -40,7 +40,10 @@ fi
 # (1)+(2)
 if [ "$COOJA_GUI" = 1 ]; then ARGS="$CSC"; else ARGS="--no-gui $CSC"; fi
 echo "[cooja-start] starting Cooja: $ARGS"
-/home/user/.local/bin/cooja --args="$ARGS" &
+# gradlew directly, not the image's ~/.local/bin/cooja wrapper: the wrapper always exits 0,
+# so a Cooja crash looked like a normal end (#D16).
+/home/user/contiki-ng/tools/cooja/gradlew --no-watch-fs --parallel --build-cache \
+  -p /home/user/contiki-ng/tools/cooja run --args="$ARGS" &
 COOJA_PID=$!
 
 # (3)

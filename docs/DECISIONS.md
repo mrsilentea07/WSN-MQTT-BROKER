@@ -206,6 +206,28 @@ fog-b action=none` κάθε 30 s από την P1 (cpu 75%) και στην P2 (
 
 ---
 
+### #D16 · 2026-11-26 · Crash της Cooja με 50 κόμβους: σειριακό buffer του border router
+**Πρόβλημα:** στο τεστ με 50 κόμβους (n50-s1) η Cooja έπεσε μετά από ≈ 7 λεπτά: SIGSEGV στο
+`doInterfaceActionsBeforeTick` του border router (hs_err). Η αιτία: στο Contiki-NG (develop 3c8c6c828)
+το `arch/platform/cooja/dev/rs232.c` έχει `SERIAL_BUF_SIZE 2048`, ενώ το `ContikiRS232.java` θεωρεί
+16 KiB και γράφει στον mote όλα τα bytes που περιμένουν μαζί, μέχρι τα 16 KiB. Όταν από το tunslip6
+μαζεύονται > 2 KiB πριν από το επόμενο tick του BR, η Java γράφει έξω από τον πίνακα και χαλάει τη
+μνήμη. Με 25 κόμβους δεν εμφανίστηκε ποτέ. Επιπλέον, το `cooja-start.sh` έγραψε «simulation finished
+(duration reached)» και βγήκε με 0, γιατί το wrapper `~/.local/bin/cooja` του image επιστρέφει πάντα 0.
+**Απόφαση:**
+- Τοπικό αντίγραφο `wsn/day2-border-router/border-router/rs232.c` με `SERIAL_BUF_SIZE (16 * 1024)`, ίσο
+  με το όριο της Java. Το `vpath` του Contiki-NG ψάχνει πρώτα στον φάκελο του project, οπότε αντικαθιστά
+  το αρχείο της πλατφόρμας μόνο για τον BR. Το `~/contiki-ng` μένει ανέγγιχτο (ίδιο για όλους). Έλεγχος:
+  `nm -S` → `simSerialReceivingData` 0x4000 bytes.
+- Το `cooja-start.sh` καλεί απευθείας το `gradlew ... run`, οπότε ένα crash της Cooja δίνει exit ≠ 0.
+**Αποτέλεσμα (live, 26/11, n50-s1, 15 λεπτά):** χωρίς crash (container up 16 λεπτά), real-time ratio
+0.997 (sim 898 s / wall 901 s), Cooja CPU 6–10%, RAM 0.86 GB. 4628 PUBLISH, PDR 100%, 29 retx, 0 dups,
+RTT μέσο 182 / p95 303 / max 555 ms. Δεν χρειάζεται μεγαλύτερο publish interval ούτε 40 κόμβοι.
+**Εναλλακτικές:** patch στο `~/contiki-ng` (δεν φαίνεται στο repo μας, ο συνεργάτης θα το έχανε)·
+μικρότερο buffer στη Java (θα έχανε bytes με `dropping rs232 data`)· λιγότεροι κόμβοι (κρύβει το bug).
+
+---
+
 ## Ανοιχτά [TBD] από τη SPEC v1
 - [ ] Payload 12 bytes (§3.6) και publish interval
 - [ ] Timeout και αριθμός retransmit για QoS 1 (§3.4)
