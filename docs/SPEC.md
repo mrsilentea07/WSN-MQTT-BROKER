@@ -358,7 +358,9 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | agent | `mig_start`, `mig_phase phase=`, `mig_done downtime_ms= size_bytes=`, `mig_abort reason=` |
 | controller | `sample node= load=` (+ τα πεδία του `/metrics`), `decide src= dst= load= dst_load= mig_id= action=`, `cooldown src=`, `no_target src=`, `no_clients src=`, `migrate_req src= dst= mig_id= status= accepted=` |
 | subscriber | `recv node= seq= via=` |
+| loadgen | `ol_start clients= rate= qos= duration_s=`, `ol_connect ok= failed=`, `ol_tick sent= acked= lost= pending= rtt_p50_ms= rtt_p95_ms=` (ανά δευτερόλεπτο, τιμές της περιόδου), `ol_done sent= acked= lost= rtt_p50_ms= rtt_p95_ms=` (node `ol`)· `stress_start load= duration_s=`, `stress_stop` (node `stress`)· ο ψεύτικος αισθητήρας γράφει τα ίδια events με τον `sensor` |
 | runner | `sync sim_ms= wall_ms=`, `run_start`, `load_start`, `run_end` |
+| runner (M3) | `p0_baseline`, `p1_load`, `p2_overload`, `p3_recovery`, `end` με `sim_us=` (χρόνος Cooja τη στιγμή της φάσης, για χωρισμό των logs ανά φάση· `experiments/m3_b0.sh`, #D15) |
 
 Τα `energest` και `stats` γράφονται κάθε `STATS_INTERVAL` (60 s) με **αθροιστικές τιμές από την εκκίνηση**: χρόνοι σε ms, `msg_*`/`bytes_*` = datagrams MQTT-SN του client, `ip_*` = πακέτα IPv6 (`uip_stat`, `ip_fwd` = προωθημένα για άλλους κόμβους). Στα Cooja motes το CPU είναι πάντα ενεργό (`lpm=0`) και ο ασύρματος (CSMA) ακούει συνεχώς, οπότε για την ενέργεια συγκρίνουμε `tx` και τους μετρητές.
 
@@ -385,3 +387,4 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 - Μεγέθη: 10 / 25 / 50 αισθητήρες × 3 επαναλήψεις.
 - Sweeps: (α) μέγεθος κατάστασης → χρόνος migration, (β) publish interval ή ένταση φόρτου **[TBD]**.
 - Σενάριο βάσης: όλοι οι αισθητήρες στο fog-a, φόρτος στο fog-a σε t = **[TBD: 120 s]**, διάρκεια run **[TBD: 10 λεπτά]**.
+- Φόρτος (#D15): (α) stress CPU μέσα στο fog container (`loadgen/stress.py`), (β) open-loop ψευδο-clients με σταθερό ρυθμό R (`loadgen/openloop.py`, service `loadgen` fd01::21, χωρίς retransmit, PUBLISH χωρίς PUBACK σε 5 s = lost). M3: `proc_cost_ms=8` + R = 90/s (≈ 75% CPU), μετά + stress 0.5.
