@@ -174,6 +174,38 @@ hops, 25 → 3, 50 → 4). Ίδιο seed και για την Cooja (`randomseed
 
 ---
 
+### #D15 · 2026-11-26 · Loadgen (α stress, β open-loop) και σενάριο M3 (B0)
+**Πρόβλημα:** οι ψεύτικοι αισθητήρες είναι closed-loop (περιμένουν PUBACK), οπότε όταν ο broker
+αργεί, ο ρυθμός τους πέφτει μόνος του και η ουρά δεν γεμίζει ποτέ (#D13). Για το M3 χρειάζεται
+φόρτος που δεν «υποχωρεί», καθώς και φόρτος CPU που δεν περνά από τον broker.
+**Απόφαση:**
+- `loadgen/openloop.py` (β): N clients (n1000+), συνολικά R PUBLISH/s σε **προκαθορισμένους
+  χρόνους** (μήνυμα k στο t0 + k/R, round robin). Χωρίς retransmit· PUBLISH χωρίς PUBACK σε 5 s =
+  lost. Log ανά δευτερόλεπτο `ol_tick` και σύνοψη `ol_done`. Τρέχει στο νέο service `loadgen` (fd01::21).
+- `loadgen/stress.py` (α): duty cycle ανά 100 ms, ως ξεχωριστή διεργασία **μέσα** στο fog container
+  (`docker exec -d fog-a python -m loadgen.stress`), ώστε να τη μετρά το cgroup (`cpu_pct`).
+- `experiments/m3_b0.sh`: P0 baseline 120 s → P1 `proc_cost_ms=8` + open-loop 90/s, 180 s (≈ 75% CPU)
+  → P2 P1 + stress 0.5, 120 s → P3 recovery 180 s. Κάθε φάση γράφεται στο `logs/m3_runner.log` με τον
+  χρόνο της Cooja (`sim_us`)· το `analysis/m3_phases.py` χωρίζει τα logs των κόμβων ανά φάση.
+**Αποτέλεσμα (live, 26/11, n25-s1, B0):**
+
+| Φάση | pubs | PDR | retx | RTT p50 / p95 / max (ms) |
+|---|---|---|---|---|
+| P0 baseline | 296 | 100% | 0 | 147 / 234 / 335 |
+| P1 load (75% CPU) | 443 | 100% | 0 | 155 / 259 / 370 |
+| P2 overload | 265 | 100% | 93 | 254 / **1941** / 2001 |
+| P3 recovery | 443 | 100% | 1 | 145 / 238 / 738 |
+
+Open-loop: 27000 sent, 706 lost (όλα στην P2), p50 8.6 ms (P1) → ≈ 2.4 s (P2). `queue_full` = 0
+(η ουρά έφτασε περίπου τα 250 μηνύματα, όχι το QUEUE_MAX). Ο controller σε B0 έγραφε `decide fog-a →
+fog-b action=none` κάθε 30 s από την P1 (cpu 75%) και στην P2 (cpu ≈ 101%). Κανένα failover:
+οι retransmit των κόμβων κάλυψαν την καθυστέρηση (p95 < 3 × 2 s), οπότε στο B0 το κόστος φαίνεται
+ως RTT/retx και όχι ως απώλειες στους κόμβους.
+**Εναλλακτικές:** closed-loop με πολλούς clients (ο ρυθμός δεν ελέγχεται)· εξωτερικό `stress-ng` (νέο
+πακέτο στο image)· stress σε ξεχωριστό container (δεν θα μετρούσε στο cgroup του fog).
+
+---
+
 ## Ανοιχτά [TBD] από τη SPEC v1
 - [ ] Payload 12 bytes (§3.6) και publish interval
 - [ ] Timeout και αριθμός retransmit για QoS 1 (§3.4)

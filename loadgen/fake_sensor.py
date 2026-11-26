@@ -166,6 +166,22 @@ class FakeSensor:
                   rc=int(reply.return_code))
         return rtt_ms
 
+    def publish_nowait(self, seq: int, value: int) -> int:
+        """Send one PUBLISH and return at once (open-loop load, no wait, no retransmit).
+
+        Returns its MsgId (0 for QoS 0). The PUBACK, if any, arrives in `inbox`.
+        """
+        assert self.topic_id is not None, "call register() first"
+        data = SensorData(self.cfg.node_id, seq, time.time_ns() // 1_000_000, value).pack()
+        msg_id = self._next_msg_id() if self.cfg.qos == 1 else 0
+        self._send(Publish(self.topic_id, msg_id, data, Flags(qos=self.cfg.qos)))
+        return msg_id
+
+    @property
+    def inbox(self) -> asyncio.Queue[Message]:
+        """Decoded replies from the broker (used by the open-loop generator)."""
+        return self._inbox
+
     async def ping(self) -> float:
         """PINGREQ -> PINGRESP (keep-alive). Returns the RTT in ms."""
         log_event("loadgen", self.node, "ping")

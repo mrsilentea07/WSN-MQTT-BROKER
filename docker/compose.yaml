@@ -137,6 +137,20 @@ services:
       wsnfog:
         ipv6_address: fd01::20
 
+  # Idle until used: docker exec loadgen python -m loadgen.openloop --broker fd01::10 ...
+  # (CPU stress, scenario α, runs inside the fog container: docker exec -d fog-a python -m loadgen.stress)
+  loadgen:
+    <<: *python-node
+    container_name: loadgen
+    hostname: loadgen
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    volumes:
+      - ..:/app:ro
+      - ../logs:/app/logs                                # writable: logs/loadgen.log
+    networks:
+      wsnfog:
+        ipv6_address: fd01::21
+
   subscriber:
     <<: *python-node
     container_name: subscriber
