@@ -6,7 +6,7 @@ A very small HTTP/1.1 server on asyncio (stdlib only, one request per connection
     GET  /metrics  -> 200 JSON from the broker (fog/metrics.py + broker fields)
     POST /config   -> 200 JSON; body {"proc_cost_ms": 20} changes the artificial cost per message
                       (#D13), answers with the values now in force
-    later: POST /migrate (SPEC §5.2)
+    POST /migrate  -> 200 {"accepted": bool, "reason", "mig_id"} (SPEC §5.2, fog/migration.py)
 
 Handlers are plain functions: (body: dict | None) -> (status, dict). This keeps the routes
 testable without sockets and lets the broker own all state.

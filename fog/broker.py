@@ -9,7 +9,8 @@ Supported:
     keep-alive: no message for KEEPALIVE_FACTOR x Duration -> client LOST (SPEC §3.7).
       A LOST session stays in the state; anything but a new CONNECT is dropped.
 State snapshot: export_state/import_state (SPEC §4, #D9); kept on disk across restarts
-when SNAPSHOT_FILE is set (fog/persist.py, #D10). Not yet: migration.
+when SNAPSHOT_FILE is set (fog/persist.py, #D10). Live migration channel on TCP MIG_PORT
+(fog/migration.py, SPEC §5): pre-copy so far, started by POST /migrate.
 
 Load (SPEC §6, #D13): received datagrams wait in a bounded queue (QUEUE_MAX, full -> drop
 reason=queue_full) and one worker processes them in order. Each datagram costs PROC_COST_MS of
@@ -22,7 +23,8 @@ no sockets. The asyncio UDP layer at the bottom only moves datagrams.
 
     python -m fog.broker          # env: NODE_NAME, GW_ID, LISTEN_PORT, SUBSCRIBER_ADDR, SUBSCRIBER_PORT,
                                   #      SNAPSHOT_FILE (empty = off), SNAPSHOT_MAX_AGE_S,
-                                  #      AGENT_PORT (0 = off), PROC_COST_MS, QUEUE_MAX
+                                  #      AGENT_PORT (0 = off), PROC_COST_MS, QUEUE_MAX,
+                                  #      MIG_PORT (0 = off)
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ from typing import Callable
 from fog.agent import Routes, serve_http
 from fog.eventlog import log_event
 from fog.metrics import Metrics
+from fog.migration import MIG_PORT, MigrationSource, MigrationTarget, migrate_route, \
+    serve_migration
 from fog.persist import MAX_AGE_S, SnapshotFile
 from fog.mqttsn import (
     Connack, Connect, DecodeError, Disconnect, GwInfo, Message, Pingreq, Pingresp, Puback,
@@ -418,8 +422,9 @@ async def serve(broker: Broker, host: str = "::", port: int = 1884, *,
     return transport, proto
 
 
-def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str]) -> Routes:
-    """HTTP routes of the agent (SPEC §6)."""
+def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str],
+                 migration: MigrationSource | None = None) -> Routes:
+    """HTTP routes of the agent (SPEC §6). POST /migrate only when `migration` is given."""
 
     def metrics(_body: dict | None) -> tuple[int, dict]:
         clients = broker.state.clients.values()
@@ -444,10 +449,22 @@ def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str]
             broker._log("config", proc_cost_ms=cost, old=old)
         return 200, {"proc_cost_ms": proto.proc_cost_ms}
 
-    return {("GET", "/health"): lambda _b: (200, {"ok": True}),
-            ("GET", "/metrics"): metrics,
-            ("GET", "/config"): config,
-            ("POST", "/config"): config}
+    routes: Routes = {("GET", "/health"): lambda _b: (200, {"ok": True}),
+                      ("GET", "/metrics"): metrics,
+                      ("GET", "/config"): config,
+                      ("POST", "/config"): config}
+    if migration is not None:
+        routes[("POST", "/migrate")] = migrate_route(migration)
+    return routes
+
+
+def node_state(source: MigrationSource, target: MigrationTarget) -> str:
+    """`state` of /metrics: the migration phase while one runs, else ACTIVE."""
+    if source.phase != "SERVING":
+        return source.phase
+    if target.phase != "IDLE":
+        return target.phase
+    return "ACTIVE"
 
 
 async def send_paced(transport: asyncio.DatagramTransport, sends: list[Send],
@@ -492,12 +509,16 @@ async def main() -> None:
     transport, proto = await serve(broker, port=port, metrics=metrics,
                                    proc_cost_ms=float(os.environ.get("PROC_COST_MS", "0")),
                                    queue_max=int(os.environ.get("QUEUE_MAX", QUEUE_MAX)))
+    mig_port = int(os.environ.get("MIG_PORT", MIG_PORT))
+    source, target = MigrationSource(broker, port=mig_port), MigrationTarget(broker)
+    mig = await serve_migration(target, port=mig_port) if mig_port else None
     agent_port = int(os.environ.get("AGENT_PORT", AGENT_PORT))
-    http = await serve_http(agent_routes(broker, proto, lambda: "ACTIVE"),
-                            port=agent_port) if agent_port else None
+    routes = agent_routes(broker, proto, lambda: node_state(source, target),
+                          source if mig_port else None)
+    http = await serve_http(routes, port=agent_port) if agent_port else None
     log_event("broker", node, "start", gw_id=gw_id, port=port,
               subscriber=f"[{sub[0]}]:{sub[1]}", snapshot=snap_path or "-",
-              agent_port=agent_port, proc_cost_ms=proto.proc_cost_ms,
+              agent_port=agent_port, mig_port=mig_port, proc_cost_ms=proto.proc_cost_ms,
               cpu_limit=metrics.cpu_limit)
     if snap and snap.from_gw is not None and broker.gw_addr:
         # the restored state came from another broker: its clients must switch to us
@@ -514,6 +535,8 @@ async def main() -> None:
     ticker.cancel()
     if http is not None:
         http.close()
+    if mig is not None:
+        mig.close()
     if snap:
         snap.save_if_due(force=True)
     log_event("broker", node, "stop")

@@ -228,6 +228,57 @@ RTT μέσο 182 / p95 303 / max 555 ms. Δεν χρειάζεται μεγαλ�
 
 ---
 
+### #D17 · 2026-11-27 · Κανάλι migration: πλαισίωση, DELTA ανά client, pre-copy
+**Πρόβλημα:** για το live migration (SPEC §5) χρειάζεται κανάλι TCP ανάμεσα στους fog nodes, με τρόπο
+να στέλνονται μόνο οι αλλαγές (DELTA) όσο η πηγή συνεχίζει να εξυπηρετεί. Η SPEC άφηνε ανοιχτό το
+σχήμα των ops και πότε ο προορισμός αρνείται.
+**Απόφαση:**
+- `fog/migration.py`: πλαισίωση 4 bytes μήκος + JSON (§5.1), `MigrationSource` (πηγή) και
+  `MigrationTarget` (προορισμός, καθαρή λογική `handle(msg) → reply`, χωρίς sockets) πάνω σε asyncio
+  streams, στο ίδιο loop με τον broker. Θύρα `MIG_PORT` (7000, 0 = off).
+- DELTA = ένα op ανά client που άλλαξε, με ολόκληρη τη session (μερικές εκατοντάδες bytes), συν
+  `topics` και `next_topic_id`. Το `diff(old, new)` συγκρίνει δύο exports· το `apply` εφαρμόζει σε αντίγραφο.
+  Πιο απλό από ops ανά πεδίο, με μικρό κόστος σε bytes.
+- Το export γίνεται ανάμεσα σε δύο datagrams (ίδιο event loop), άρα κάθε αντίγραφο είναι συνεπές
+  χωρίς κλείδωμα.
+- PREPARE: άρνηση μόνο για `busy` ή `client_exists` (ACTIVE session· μια LOST δεν μετρά).
+- Πρώτος DELTA πάντα· συνέχεια όσο > 20 ops, έως 5 γύρους. Timeout απάντησης 3 s στην πηγή, 30 s
+  αδράνειας στον προορισμό.
+- `POST /migrate` (agent) ξεκινά το migration στο παρασκήνιο και απαντά αμέσως `{"accepted"}`.
+  Το `/metrics` δείχνει τη φάση στο `state`.
+- Μέχρι να γραφτούν FREEZE/ACTIVATE (Παρ 27/11) η πηγή κλείνει τη σύνδεση μετά το pre-copy και ο
+  προορισμός πετά τη shadow (`mig_abort reason=closed`).
+**Αποτέλεσμα:** 31 νέα tests (246 συνολικά), μαζί με 5 fake sensors που στέλνουν QoS 1 την ώρα του
+pre-copy (100/100 PUBACK). Live (27/11, n10-s1): `POST /migrate` fog-a → fog-b, 10 clients, SNAPSHOT
+2760 bytes, 1 γύρος DELTA με 0 ops, 3025 bytes συνολικά, 2 ms.
+**Εναλλακτικές:** ops ανά πεδίο (`clients/n2/last_seen_ms`, περισσότερος κώδικας, λίγο κέρδος)·
+μόνο SNAPSHOT χωρίς DELTA (stop-and-copy, μεγαλύτερο downtime)· έλεγχος φόρτου στο PREPARE (διπλή
+δουλειά με τον controller).
+
+---
+
+### #D18 · 2026-11-27 · Experiment runner με αρχεία σεναρίου
+**Πρόβλημα:** τα πειράματα (§10) πρέπει να τρέχουν ίδια και επαναλήψιμα, με καθαρή αρχή και τα logs
+μαζεμένα ανά run. Το `experiments/m3_b0.sh` έκανε μόνο τις φάσεις φόρτου σε stack που ήδη έτρεχε.
+**Απόφαση:**
+- Σενάριο = απλό αρχείο `KEY=VALUE` στο `experiments/scenarios/` (το διαβάζει το bash και το compose
+  βλέπει τις τιμές ως env): `CSC`, `SENSORS`, `LOAD`, `DURATION_S` και όποια μεταβλητή του compose
+  (`CTRL_MODE`, `FULL_RECONNECT`, `PUBLISH_QOS`, ...). Χωρίς YAML/νέα πακέτα.
+- `experiments/run.sh <σενάριο>`: compose down → τα παλιά logs μετακινούνται στο
+  `experiments/results/_previous/<ώρα>/` (δεν σβήνονται) → σβήνονται τα volumes `fog-a-state`/`fog-b-state`
+  (κανένα snapshot από το προηγούμενο run) → up → αναμονή μέχρι και οι `SENSORS` αισθητήρες να γίνουν
+  ACTIVE → φόρτος (`LOAD=idle` ή script `experiments/<LOAD>.sh`, π.χ. `m3_b0`) → συλλογή στο
+  `experiments/results/<NAME>/<ώρα>/` (logs, `docker logs` κάθε service, σενάριο, `meta.txt` με commit)
+  → down. Η συλλογή και το down γίνονται και σε σφάλμα ή Ctrl-C (trap).
+- Ο αριθμός αισθητήρων δίνεται ρητά στο σενάριο (`SENSORS`): το μέτρημα `<mote>` στο .csc δεν είναι
+  αξιόπιστο (εμφανίζεται και σε plugins).
+**Αποτέλεσμα (27/11):** `smoke-n10` (idle 120 s): ready σε ≈ 40 s, 138 PUBLISH, PDR 100%, σύνολο 2:43.
+Σύντομο `m3_b0` σε n10 (20/30/30/20 s): όλες οι φάσεις και το `loadgen.log` στον φάκελο αποτελεσμάτων.
+**Εναλλακτικές:** σενάρια σε YAML/JSON (χρειάζεται parser)· runner σε Python (περισσότερος κώδικας
+για docker/compose χωρίς όφελος εδώ)· καθάρισμα με `compose down -v` (θα έσβηνε και το `cooja-gradle`).
+
+---
+
 ## Ανοιχτά [TBD] από τη SPEC v1
 - [ ] Payload 12 bytes (§3.6) και publish interval
 - [ ] Timeout και αριθμός retransmit για QoS 1 (§3.4)

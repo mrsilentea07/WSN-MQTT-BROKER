@@ -53,6 +53,12 @@ python3 -m wsn.tools.gen_topology -n 25 --seed 2 --duration 600     # -> wsn/sim
 # Controller: B0 (default) μόνο καταγράφει, MIG στέλνει POST /migrate στην πηγή (#D14)
 CTRL_MODE=MIG HIGH=70 LOW=40 N_SAMPLES=3 COOLDOWN_S=30 docker compose -f docker/compose.yaml up -d
 
+# Πείραμα από αρχείο σεναρίου: up → αναμονή ACTIVE → φόρτος → logs στο experiments/results/ → down (#D18)
+experiments/run.sh experiments/scenarios/smoke-n10.env
+
+# Pre-copy migration με το χέρι (μέχρι το pre-copy προς το παρόν, #D17)
+docker exec subscriber python -c "import urllib.request as u; print(u.urlopen(u.Request('http://[fd01::10]:8000/migrate', b'{\"dst\": \"fd01::11\", \"clients\": \"all\"}', method='POST')).read())"
+
 # Μόνο η πλευρά Fog, χωρίς Cooja (ανάπτυξη broker με τον ψεύτικο αισθητήρα)
 docker compose -f docker/compose.yaml up -d --no-deps fog-a subscriber
 docker exec subscriber python /app/loadgen/fake_sensor.py --broker fd01::10 --count 5 --qos 0
