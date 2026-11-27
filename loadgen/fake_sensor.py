@@ -77,9 +77,9 @@ class FakeSensor:
         self._transport, _ = await loop.create_datagram_endpoint(
             lambda: _Protocol(self._inbox, self.node),
             local_addr=("::", self.cfg.local_port),
-            remote_addr=(self.cfg.broker, self.cfg.port),
             family=socket.AF_INET6,
-        )
+        )   # not connected: like the motes (simple-udp, any sender), a PUBACK may come from
+            # another broker during a migration (FORWARD, #D19)
 
     def close(self) -> None:
         if self._transport is not None:
@@ -88,7 +88,7 @@ class FakeSensor:
 
     def _send(self, msg: Message) -> None:
         assert self._transport is not None, "call start() first"
-        self._transport.sendto(encode(msg))
+        self._transport.sendto(encode(msg), (self.cfg.broker, self.cfg.port))
 
     def _next_msg_id(self) -> int:
         self._msg_id = self._msg_id % 0xFFFF + 1     # 1..65535, never 0

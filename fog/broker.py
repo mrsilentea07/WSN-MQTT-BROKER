@@ -10,7 +10,8 @@ Supported:
       A LOST session stays in the state; anything but a new CONNECT is dropped.
 State snapshot: export_state/import_state (SPEC §4, #D9); kept on disk across restarts
 when SNAPSHOT_FILE is set (fog/persist.py, #D10). Live migration channel on TCP MIG_PORT
-(fog/migration.py, SPEC §5): pre-copy so far, started by POST /migrate.
+(fog/migration.py, SPEC §5), started by POST /migrate: freeze/held/unfreeze/release on the
+source, adopt on the destination (#D19).
 
 Load (SPEC §6, #D13): received datagrams wait in a bounded queue (QUEUE_MAX, full -> drop
 reason=queue_full) and one worker processes them in order. Each datagram costs PROC_COST_MS of
@@ -24,7 +25,7 @@ no sockets. The asyncio UDP layer at the bottom only moves datagrams.
     python -m fog.broker          # env: NODE_NAME, GW_ID, LISTEN_PORT, SUBSCRIBER_ADDR, SUBSCRIBER_PORT,
                                   #      SNAPSHOT_FILE (empty = off), SNAPSHOT_MAX_AGE_S,
                                   #      AGENT_PORT (0 = off), PROC_COST_MS, QUEUE_MAX,
-                                  #      MIG_PORT (0 = off)
+                                  #      MIG_PORT (0 = off), TFWD_S, FWD_QUIET_S
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ from typing import Callable
 from fog.agent import Routes, serve_http
 from fog.eventlog import log_event
 from fog.metrics import Metrics
-from fog.migration import MIG_PORT, MigrationSource, MigrationTarget, migrate_route, \
+from fog.migration import FWD_QUIET_S, MIG_PORT, MigrationSource, MigrationTarget, migrate_route, \
     serve_migration
 from fog.persist import MAX_AGE_S, SnapshotFile
 from fog.mqttsn import (
@@ -150,6 +151,8 @@ class Broker:
         self.state = BrokerState(gw_id=gw_id)
         self._by_addr: dict[Addr, str] = {}                    # (addr, port) -> client_id
         self._announcing: dict[str, tuple[int, int]] = {}      # client_id -> (sent, next_ms)
+        self._frozen: set[str] = set()                         # migration: not processed here
+        self.held: list[tuple[bytes, Addr]] = []               # their datagrams, in arrival order
 
     # -- helpers -----------------------------------------------------------
     def _log(self, event: str, seq: int | None = None, **fields: object) -> None:
@@ -168,6 +171,9 @@ class Broker:
     def handle(self, data: bytes, addr: Addr) -> list[Send]:
         """One datagram from `addr` -> datagrams to send (replies and forwards)."""
         addr = (addr[0], addr[1])
+        if self._frozen and self._by_addr.get(addr) in self._frozen:
+            self.held.append((data, addr))       # migration in progress (SPEC §5.3 FREEZE)
+            return []
         try:
             msg = decode(data)
         except DecodeError as e:
@@ -220,6 +226,63 @@ class Broker:
         self.state = state
         self._by_addr = {(c.addr, c.port): cid for cid, c in state.clients.items()}
         self._log("state_import", version=state.version, clients=len(state.clients))
+
+    # -- live migration (SPEC §5.3, #D19) ------------------------------------
+    def freeze(self, client_ids: list[str]) -> None:
+        """Stop processing these clients: their datagrams go to self.held."""
+        self._frozen = set(client_ids)
+        self._log("freeze", clients=len(client_ids))
+
+    def take_held(self) -> list[tuple[bytes, Addr]]:
+        """Held datagrams so far (and forget them): the source forwards them."""
+        held, self.held = self.held, []
+        return held
+
+    def unfreeze(self) -> list[Send]:
+        """Rollback: process the clients again, held datagrams first, in order."""
+        held = self.take_held()
+        self._frozen = set()
+        self._log("unfreeze", held=len(held))
+        sends = []
+        for data, addr in held:
+            sends += self.handle(data, addr)
+        return sends
+
+    def release(self, client_ids: list[str]) -> None:
+        """After a migration: these sessions now live on another broker, forget them."""
+        for cid in client_ids:
+            c = self.state.clients.pop(cid, None)
+            if c is not None:
+                self._by_addr.pop((c.addr, c.port), None)
+            self._announcing.pop(cid, None)
+        self._frozen -= set(client_ids)
+        self.held = []
+        self._changed()
+        self._log("release", clients=len(client_ids))
+
+    def adopt(self, snap: dict) -> list[str]:
+        """Add the clients of a migrated snapshot to this broker's own state (merge, not replace).
+
+        Each client keeps its own TopicIds (they live in the session), so no REGISTER is needed.
+        Global topic names missing here are added; next_topic_id becomes the larger of the two, so
+        a new REGISTER never reuses a TopicId a migrated client already has. Every adopted client
+        gets a fresh keep-alive window. Returns the adopted client ids.
+        """
+        incoming = BrokerState.from_dict(snap)
+        now = self.clock()
+        for cid, c in incoming.clients.items():
+            old = self.state.clients.get(cid)
+            if old is not None:                   # e.g. an old LOST session of the same client
+                self._by_addr.pop((old.addr, old.port), None)
+            c.last_seen_ms = now
+            self.state.clients[cid] = c
+            self._by_addr[(c.addr, c.port)] = cid
+        for name, tid in incoming.topics.items():
+            self.state.topics.setdefault(name, tid)
+        self.state.next_topic_id = max(self.state.next_topic_id, incoming.next_topic_id)
+        self._changed()
+        self._log("state_adopt", version=self.state.version, clients=len(incoming.clients))
+        return list(incoming.clients)
 
     def announce(self, client_ids: list[str] | None = None) -> list[Send]:
         """Unicast GWINFO "I am your broker now" to ACTIVE clients (SPEC §3.5, #D3)."""
@@ -510,7 +573,17 @@ async def main() -> None:
                                    proc_cost_ms=float(os.environ.get("PROC_COST_MS", "0")),
                                    queue_max=int(os.environ.get("QUEUE_MAX", QUEUE_MAX)))
     mig_port = int(os.environ.get("MIG_PORT", MIG_PORT))
-    source, target = MigrationSource(broker, port=mig_port), MigrationTarget(broker)
+
+    def send_now(sends: list[Send]) -> None:
+        for out, dst in sends:
+            transport.sendto(out, dst)
+
+    tfwd = os.environ.get("TFWD_S")
+    source = MigrationSource(broker, port=mig_port, udp_send=send_now,
+                             tfwd_s=float(tfwd) if tfwd else None,
+                             quiet_s=float(os.environ.get("FWD_QUIET_S", FWD_QUIET_S)))
+    target = MigrationTarget(broker, send_now=send_now,
+                             send_paced=lambda sends: send_paced(transport, sends))
     mig = await serve_migration(target, port=mig_port) if mig_port else None
     agent_port = int(os.environ.get("AGENT_PORT", AGENT_PORT))
     routes = agent_routes(broker, proto, lambda: node_state(source, target),

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import socket
 import struct
 
 import pytest
@@ -347,7 +348,7 @@ def test_migrate_route_runs_precopy_in_background():
     a.state.clients["n3"].state = "LOST"             # "all" = ACTIVE clients only
 
     async def body(target, port):
-        src = MigrationSource(a, port=port)
+        src = MigrationSource(a, port=port, quiet_s=0.05)
         routes = agent_routes(a, None, lambda: node_state(src, target), src)
         req = json.dumps({"mig_id": "m1", "dst": "::1", "clients": "all"}).encode()
         status, resp = dispatch(routes, "POST", "/migrate", req)
@@ -361,7 +362,8 @@ def test_migrate_route_runs_precopy_in_background():
     assert (status, resp["accepted"], resp["mig_id"]) == (200, True, "m1")
     assert (second["accepted"], second["reason"]) == (False, "busy")
     assert state_during == "PREPARING"
-    assert res is not None and res.rounds == 1 and phase == "SERVING"
+    assert res is not None and res.precopy.rounds == 1 and phase == "SERVING"
+    assert a.state.clients.keys() == {"n3"}          # n2 migrated and released, LOST n3 stays
 
 
 # --- with fake sensors over UDP: the broker keeps serving during pre-copy ---------------
@@ -407,3 +409,250 @@ def test_precopy_while_fake_sensors_publish():
     assert acked == 100                              # every PUBLISH acked during the migration
     assert shadow["clients"].keys() == {f"n{100 + i}" for i in range(5)}
     assert shadow["version"] == res.version
+
+
+# =================================================================================
+# Friday: FREEZE -> final DELTA -> ACTIVATE -> FORWARD -> RELEASE, rollback (#D19)
+# =================================================================================
+
+from fog.mqttsn import GwInfo, Puback, decode   # noqa: E402
+
+
+def sends_to(sends, a):
+    return [decode(d) for d, dst in sends if dst == a]
+
+
+# --- broker: freeze / unfreeze / release / adopt ------------------------------------
+
+def test_freeze_holds_only_the_frozen_clients():
+    b = busy_broker()
+    b.freeze(["n2"])
+    pub2 = encode(Publish(1, 101, SensorData(2, 2, 0, 2000).pack()))
+    pub3 = encode(Publish(2, 101, SensorData(3, 2, 0, 2000).pack()))
+    assert b.handle(pub2, addr(2)) == []                       # held, no PUBACK
+    assert sends_to(b.handle(pub3, addr(3)), addr(3)) == [Puback(2, 101)]   # n3 still served
+    assert b.held == [(pub2, addr(2))]
+    replay = b.unfreeze()                                      # rollback
+    assert sends_to(replay, addr(2)) == [Puback(1, 101)]
+    assert b.held == [] and b.handle(pub2, addr(2))            # processed again (dup ack)
+
+
+def test_release_forgets_the_clients():
+    b = busy_broker()
+    b.freeze(["n2"])
+    b.handle(encode(Publish(1, 102, b"x")), addr(2))
+    v = b.state.version
+    b.release(["n2"])
+    assert b.state.clients.keys() == {"n3"} and b.held == [] and b.state.version == v + 1
+    assert b.handle(encode(Publish(1, 103, b"x")), addr(2)) == []   # not_connected now
+
+
+def test_adopt_merges_instead_of_replacing():
+    a = busy_broker(clients=(2, 3))                  # topics wsn/2/data=1, wsn/3/data=2
+    b = Broker("fog-b", 2, SUB, clock=lambda: 5000)
+    b.handle(encode(Connect("n7")), addr(7))
+    b.handle(encode(Register(0, 1, "wsn/7/data")), addr(7))   # B: wsn/7/data = 1 (clash with A)
+    b.state.clients["n7"].state = "ACTIVE"
+    adopted = b.adopt(a.export_state())
+    assert sorted(adopted) == ["n2", "n3"]
+    assert b.state.clients.keys() == {"n2", "n3", "n7"}
+    assert b.state.topics["wsn/7/data"] == 1 and b.state.topics["wsn/3/data"] == 2
+    assert b.state.next_topic_id == 3
+    assert all(b.state.clients[c].last_seen_ms == 5000 for c in ("n2", "n3"))
+    # n2 publishes on B with the TopicId it got from A: works, no REGISTER
+    out = b.handle(encode(Publish(1, 150, SensorData(2, 9, 0, 1).pack())), addr(2))
+    assert sends_to(out, addr(2)) == [Puback(1, 150)]
+    assert json.loads(next(d for d, dst in out if dst == SUB))["topic"] == "wsn/2/data"
+    # a new REGISTER on B never reuses an id a migrated client already has
+    out = b.handle(encode(Register(0, 2, "wsn/2/extra")), addr(2))
+    assert decode(out[0][0]).topic_id == 3
+
+
+def test_adopt_replaces_an_old_lost_session():
+    a = busy_broker(clients=(2,))
+    b = busy_broker("fog-b", 2, clients=(2,))
+    b.state.clients["n2"].state = "LOST"
+    b.adopt(a.export_state())
+    assert b.state.clients["n2"].state == "ACTIVE"
+
+
+# --- destination logic (pure) ----------------------------------------------------
+
+def run_to_activate(a: Broker, t: MigrationTarget, ids: list[str]) -> dict:
+    t.handle(message("PREPARE", "m1", clients=ids))
+    snap = a.export_state(ids)
+    t.handle(message("SNAPSHOT", "m1", version=snap["version"], state=snap))
+    assert t.handle(message("FREEZE", "m1")) is None
+    t.handle(message("DELTA", "m1", from_version=snap["version"], to_version=snap["version"],
+                     ops=[]))
+    return t.handle(message("ACTIVATE", "m1", final_version=snap["version"]))
+
+
+def test_target_full_sequence():
+    a = busy_broker()
+    b = Broker("fog-b", 2, SUB, gw_addr="fd01::11")
+    t = MigrationTarget(b)
+    assert run_to_activate(a, t, ["n2", "n3"])["type"] == "ACTIVATE_ACK"
+    assert t.phase == "ACTIVE" and b.state.clients.keys() == {"n2", "n3"}
+    gw = [decode(d) for d, _ in t.out_paced]
+    assert gw == [GwInfo(2, "fd01::11")] * 2                    # unicast GWINFO to each client
+    pub = encode(Publish(1, 101, SensorData(2, 2, 0, 2000).pack()))
+    assert t.handle(message("FORWARD", "m1", src_addr=addr(2)[0], src_port=addr(2)[1],
+                            payload_hex=pub.hex())) is None
+    assert sends_to(t.out_now, addr(2)) == [Puback(1, 101)]    # B answers the sensor directly
+    assert t.handle(message("RELEASE", "m1")) is None
+    assert t.phase == "IDLE" and b.state.clients.keys() == {"n2", "n3"}
+
+
+def test_target_activate_with_wrong_version_aborts_and_keeps_state():
+    a = busy_broker()
+    b = Broker("fog-b", 2, SUB)
+    t = MigrationTarget(b)
+    t.handle(message("PREPARE", "m1", clients=["n2"]))
+    snap = a.export_state(["n2"])
+    t.handle(message("SNAPSHOT", "m1", version=snap["version"], state=snap))
+    reply = t.handle(message("ACTIVATE", "m1", final_version=snap["version"] + 5))
+    assert (reply["type"], reply["reason"]) == ("ABORT", "version_mismatch")
+    assert b.state.clients == {} and t.phase == "IDLE"
+
+
+def test_target_closed_after_activate_keeps_clients():
+    a = busy_broker()
+    b = Broker("fog-b", 2, SUB)
+    t = MigrationTarget(b)
+    run_to_activate(a, t, ["n2"])
+    t.reset("closed")                                # no rollback after ACTIVATE (SPEC §5.4)
+    assert b.state.clients.keys() == {"n2"} and t.phase == "IDLE"
+
+
+# --- whole migration over TCP + UDP with fake sensors ---------------------------------
+
+class SubSink(asyncio.DatagramProtocol):
+    def __init__(self):
+        self.docs = []
+
+    def datagram_received(self, data, addr):
+        self.docs.append(json.loads(data))
+
+
+async def two_brokers_and_sensors(n=5, target_cls=MigrationTarget):
+    """fog-a and fog-b on [::1] (UDP + migration server on B), a subscriber, n fake sensors on A."""
+    loop = asyncio.get_running_loop()
+    sub_t, sink = await loop.create_datagram_endpoint(SubSink, local_addr=("::1", 0),
+                                                      family=socket.AF_INET6)
+    sub = ("::1", sub_t.get_extra_info("sockname")[1])
+    a, b = Broker("fog-a", 1, sub), Broker("fog-b", 2, sub, gw_addr="::1")
+    a_t, _ = await serve(a, host="::1", port=0)
+    b_t, _ = await serve(b, host="::1", port=0)
+
+    def sender(t):
+        return lambda sends: [t.sendto(d, dst) for d, dst in sends]
+
+    target = target_cls(b, send_now=sender(b_t), send_paced=None)
+    server = await serve_migration(target, host="::1", port=0, idle_timeout=2.0)
+    a_port = a_t.get_extra_info("sockname")[1]
+    sensors = [FakeSensor(SensorConfig(broker="::1", port=a_port, node_id=100 + i,
+                                       local_port=0, timeout=0.5)) for i in range(n)]
+    for s in sensors:
+        await s.start()
+        await s.connect()
+        await s.register()
+    env = {"a": a, "b": b, "a_t": a_t, "target": target, "sink": sink, "sensors": sensors,
+           "mig_port": server.sockets[0].getsockname()[1], "send_a": sender(a_t)}
+
+    def close():
+        for s in sensors:
+            s.close()
+        for t in (a_t, b_t, sub_t):
+            t.close()
+        server.close()
+
+    return env, close
+
+
+async def traffic(sensors, rounds=30, gap=0.01):
+    acked = 0
+    for seq in range(1, rounds + 1):
+        rtts = await asyncio.gather(*(s.publish(seq, seq) for s in sensors))
+        acked += sum(r is not None for r in rtts)
+        await asyncio.sleep(gap)
+    return acked
+
+
+def received(sink):
+    keys = [(d["client"], d["data_hex"]) for d in sink.docs]
+    return len(keys), len(set(keys))
+
+
+def test_live_migration_with_fake_sensors_no_loss_no_dup():
+    async def go():
+        env, close = await two_brokers_and_sensors()
+        try:
+            pub = asyncio.create_task(traffic(env["sensors"]))
+            await asyncio.sleep(0.1)
+            src = MigrationSource(env["a"], port=env["mig_port"], udp_send=env["send_a"],
+                                  quiet_s=0.3, tfwd_s=3.0)
+            res = await src.run("m1", "::1", src.resolve_clients("all"))
+            acked = await pub
+            await asyncio.sleep(0.1)
+            return env, res, acked
+        finally:
+            close()
+
+    env, res, acked = asyncio.run(go())
+    assert acked == 150                                   # 5 sensors x 30, all acked
+    total, unique = received(env["sink"])
+    assert (total, unique) == (150, 150)                  # no loss, no duplicate at the subscriber
+    assert env["a"].state.clients == {}                   # released on A
+    assert env["b"].state.clients.keys() == {f"n{100 + i}" for i in range(5)}
+    assert res.forwarded > 0 and res.forward_end in ("quiet", "tfwd")
+    assert res.downtime_ms < 500
+    vias = {d["via"] for d in env["sink"].docs}
+    assert vias == {"fog-a", "fog-b"}                     # forwarded ones were handled by B
+
+
+def test_rollback_when_activate_fails_keeps_clients_on_a():
+    class FailingTarget(MigrationTarget):
+        def _on_activate(self, msg, mig_id):
+            raise MigrationError("disk_full")
+
+    async def go():
+        env, close = await two_brokers_and_sensors(target_cls=FailingTarget)
+        try:
+            pub = asyncio.create_task(traffic(env["sensors"], rounds=20))
+            await asyncio.sleep(0.1)
+            src = MigrationSource(env["a"], port=env["mig_port"], udp_send=env["send_a"])
+            res = await src.run("m1", "::1", src.resolve_clients("all"))
+            acked = await pub
+            return env, res, acked, src.phase
+        finally:
+            close()
+
+    env, res, acked, phase = asyncio.run(go())
+    assert res is None and phase == "SERVING"
+    assert acked == 100
+    assert received(env["sink"]) == (100, 100)
+    assert len(env["a"].state.clients) == 5 and env["b"].state.clients == {}
+    assert env["a"].held == [] and not env["a"]._frozen
+
+
+def test_migrate_twice_back_and_forth():
+    """A -> B, then B -> A again: the old LOST/absent sessions do not block the way back."""
+    async def go():
+        env, close = await two_brokers_and_sensors(n=2)
+        try:
+            a, b = env["a"], env["b"]
+            src_a = MigrationSource(a, port=env["mig_port"], quiet_s=0.05)
+            assert await src_a.run("m1", "::1", ["n100", "n101"]) is not None
+            back_target = MigrationTarget(a)
+            server = await serve_migration(back_target, host="::1", port=0)
+            src_b = MigrationSource(b, port=server.sockets[0].getsockname()[1], quiet_s=0.05)
+            res = await src_b.run("m2", "::1", ["n100", "n101"])
+            server.close()
+            return a, b, res
+        finally:
+            close()
+
+    a, b, res = asyncio.run(go())
+    assert res is not None
+    assert a.state.clients.keys() == {"n100", "n101"} and b.state.clients == {}
