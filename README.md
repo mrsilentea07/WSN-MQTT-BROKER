@@ -56,7 +56,14 @@ CTRL_MODE=MIG HIGH=70 LOW=40 N_SAMPLES=3 COOLDOWN_S=30 docker compose -f docker/
 # Πείραμα από αρχείο σεναρίου: up → αναμονή ACTIVE → φόρτος → logs στο experiments/results/ → down (#D18)
 experiments/run.sh experiments/scenarios/smoke-n10.env
 
-# Pre-copy migration με το χέρι (μέχρι το pre-copy προς το παρόν, #D17)
+# Ένα live migration fog-a → fog-b μέσα από τον runner (#D19)
+experiments/run.sh experiments/scenarios/mig-n10.env
+
+# Αποτελέσματα σε CSV: ανά run (nodes.csv, run.csv) και όλα μαζί (experiments/results/all_runs.csv, #D20)
+python3 -m analysis.parse_run experiments/results/mig-n10/<ώρα>
+python3 -m analysis.collect
+
+# Live migration με το χέρι σε stack που τρέχει (#D17, #D19)
 docker exec subscriber python -c "import urllib.request as u; print(u.urlopen(u.Request('http://[fd01::10]:8000/migrate', b'{\"dst\": \"fd01::11\", \"clients\": \"all\"}', method='POST')).read())"
 
 # Μόνο η πλευρά Fog, χωρίς Cooja (ανάπτυξη broker με τον ψεύτικο αισθητήρα)

@@ -291,6 +291,18 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
   κάνει· αυτό είναι δουλειά του controller (§7).
 - Ο προορισμός πετά τη shadow κατάσταση αν κλείσει η σύνδεση ή δεν έρθει μήνυμα για 30 s πριν από το
   ACTIVATE.
+- FREEZE (#D19): ο broker της πηγής δεν επεξεργάζεται πια τα datagrams των migrated clients· τα κρατά
+  με τη σειρά άφιξης. Οι υπόλοιποι clients εξυπηρετούνται κανονικά. Στο FREEZE ο προορισμός δεν απαντά.
+- ACTIVATE: ο προορισμός **προσθέτει** τους clients στη δική του κατάσταση (merge, όχι αντικατάσταση).
+  Κάθε client κρατά τα δικά του TopicId (δεν χρειάζεται νέο REGISTER), τα ονόματα topics που λείπουν
+  προστίθενται, το `next_topic_id` γίνεται το μεγαλύτερο από τα δύο και όλοι παίρνουν νέο παράθυρο
+  keep-alive. Μετά στέλνει unicast GWINFO (§3.5) σε όλους.
+- FORWARD: πρώτα τα datagrams που κρατήθηκαν, μετά όσα φτάνουν ακόμα. Ο προορισμός τα επεξεργάζεται
+  σαν να ήρθαν από τον αισθητήρα και απαντά ο ίδιος, απευθείας μέσω UDP. Το FORWARD τελειώνει όταν
+  κανένας migrated client δεν έχει στείλει στην πηγή για **15 s** (`FWD_QUIET_S`, όλοι άλλαξαν broker)
+  ή το αργότερο στα Tfwd = 2 × keepalive (`TFWD_S`).
+- Σφάλμα πριν από το ACTIVATE_ACK: η πηγή επεξεργάζεται τα datagrams που κράτησε, με τη σειρά (rollback).
+  Σφάλμα μετά: η πηγή κάνει RELEASE των clients τοπικά (`mig_done forward_end=error`).
 
 ### 5.4 Rollback
 - Οποιαδήποτε αποτυχία (timeout **[TBD: 3 s]** ανά απάντηση, `ok=false`, κομμένη σύνδεση) **πριν**
@@ -368,12 +380,13 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | component | events |
 |---|---|
 | sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover from= to= reason=`, `pingreq`, `pingresp rtt_ms=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
-| broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd` |
-| agent | `mig_start mig_id= dst= clients=`, `mig_phase mig_id= phase=` (`preparing`, `precopy`, `snapshot version= clients= size_bytes=`, `delta round= ops= version= size_bytes=`, `precopy_done rounds= last_ops= version= size_bytes= sent_bytes= duration_ms=`· στον προορισμό `shadow clients= src_gw= est_size_bytes=`), `mig_done downtime_ms= size_bytes=`, `mig_abort mig_id= reason= phase=` |
+| broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd`· migration: `freeze clients=`, `unfreeze held=`, `release clients=`, `state_adopt version= clients=` |
+| agent | `mig_start mig_id= dst= clients=`, `mig_phase mig_id= phase=` (πηγή: `preparing`, `precopy`, `snapshot version= clients= size_bytes=`, `delta round= ops= version= size_bytes=`, `precopy_done rounds= last_ops= version= size_bytes= sent_bytes= duration_ms=`, `frozen`, `activated final_ops= downtime_ms= held=`, `forwarding`· προορισμός: `shadow clients= src_gw= est_size_bytes=`, `frozen`, `active clients=`, `release clients=`, `closed reason=`), `mig_done mig_id= downtime_ms= size_bytes= clients= rounds= final_ops= forwarded= forward_ms= forward_end=quiet\|tfwd\|error duration_ms=`, `mig_abort mig_id= reason= phase=` |
 | controller | `sample node= load=` (+ τα πεδία του `/metrics`), `decide src= dst= load= dst_load= mig_id= action=`, `cooldown src=`, `no_target src=`, `no_clients src=`, `migrate_req src= dst= mig_id= status= accepted=` |
 | subscriber | `recv node= seq= via=` |
 | loadgen | `ol_start clients= rate= qos= duration_s=`, `ol_connect ok= failed=`, `ol_tick sent= acked= lost= pending= rtt_p50_ms= rtt_p95_ms=` (ανά δευτερόλεπτο, τιμές της περιόδου), `ol_done sent= acked= lost= rtt_p50_ms= rtt_p95_ms=` (node `ol`)· `stress_start load= duration_s=`, `stress_stop` (node `stress`)· ο ψεύτικος αισθητήρας γράφει τα ίδια events με τον `sensor` |
 | runner | node `run`: `run_start name= sensors= load=`, `sync sim_ms= wall_ms=`, `load_start load=`, `run_end ok=`· όλα με `sim_us=` (`experiments/run.sh`, #D18) |
+| runner (migration) | node `mig`: `p0_baseline duration_s=`, `migrate src= dst=`, `end` με `sim_us=` (`experiments/mig_once.sh`, #D19) |
 | runner (M3) | `p0_baseline`, `p1_load`, `p2_overload`, `p3_recovery`, `end` με `sim_us=` (χρόνος Cooja τη στιγμή της φάσης, για χωρισμό των logs ανά φάση· `experiments/m3_b0.sh`, #D15) |
 
 Τα `energest` και `stats` γράφονται κάθε `STATS_INTERVAL` (60 s) με **αθροιστικές τιμές από την εκκίνηση**: χρόνοι σε ms, `msg_*`/`bytes_*` = datagrams MQTT-SN του client, `ip_*` = πακέτα IPv6 (`uip_stat`, `ip_fwd` = προωθημένα για άλλους κόμβους). Στα Cooja motes το CPU είναι πάντα ενεργό (`lpm=0`) και ο ασύρματος (CSMA) ακούει συνεχώς, οπότε για την ενέργεια συγκρίνουμε `tx` και τους μετρητές.
@@ -394,6 +407,11 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | Απώλειες κατά το migration | PUBLISH χωρίς PUBACK στο παράθυρο ±10 s | sensor |
 | Ενέργεια | Energest (CPU, LPM, TX, RX) ανά κόμβο | sensor |
 | CPU/RAM ανά fog | `/metrics` | controller log |
+
+Υπολογισμός από τα logs (#D20, `analysis/parse_run.py`): μετρά μόνο ό,τι έστειλαν οι αισθητήρες μετά
+το `run_start` του runner (μαζί με τις απαντήσεις τους, ακόμα κι αν έρθουν μετά το `run_end`). Για το
+κενό στον subscriber: ανά αισθητήρα ο χρόνος από την τελευταία παραλαβή πριν από το `activated` της
+πηγής μέχρι την πρώτη μετά· χωρίς επίδραση του migration ισούται με το publish interval (10 s).
 
 ## 10. Πειράματα
 
