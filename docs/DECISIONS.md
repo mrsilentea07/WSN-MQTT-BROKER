@@ -341,6 +341,30 @@ runs της ημέρας: smoke-n10 PDR 100% RTT p95 182 ms· m3-short-n10 RTT p
 υπολογισμός θα γινόταν πάλι αλλού)· χρόνος migration = `mig_start` (περιλαμβάνει το pre-copy, όπου δεν
 αλλάζει τίποτα για τους αισθητήρες).
 
+### #D21 · 2026-11-28 · M4: ο controller αποφασίζει τη migration· GWINFO και clients κατά το FORWARD
+**Πρόβλημα:** στο πρώτο M4 με 25 αισθητήρες (controller σε MIG, CPU stress στον fog-a) χάθηκαν και τα 2
+πρώτα GWINFO προς τον n23. Ο n23 συνέχισε να στέλνει στον fog-a, που του έκανε FORWARD στον fog-b. Το
+πρώτο προωθημένο PUBLISH μετρήθηκε ως `announce_ok`, οπότε ο fog-b σταμάτησε τις επαναλήψεις GWINFO. Το
+FORWARD κράτησε ως το TFWD (120 s) και μετά το RELEASE ο n23 βρήκε τον fog-b μόνο με failover (1 απώλεια).
+Επίσης, όσο διαρκούσε το FORWARD, το `/metrics` του fog-a έδειχνε ακόμα 25 clients, και ο controller ζητούσε
+νέα migration κάθε 30 s (απορρίφθηκαν ως busy, αλλά 3 αποφάσεις αντί για 1).
+**Απόφαση:**
+- Ένα datagram που φτάνει στον προορισμό μέσω FORWARD (`Broker.handle(..., forwarded=True)`) εξυπηρετείται
+  κανονικά, αλλά **δεν** σταματά τις επαναλήψεις GWINFO: δείχνει ότι ο client ζει, όχι ότι πήρε το GWINFO.
+  Μόνο datagram που έρχεται απευθείας από τον client μετρά ως `announce_ok`.
+- Το `clients` στο `/metrics` = ACTIVE clients που **δεν** είναι frozen για migration
+  (`Broker.served_clients()`). Μετά το ACTIVATE ο controller βλέπει αμέσως `no_clients`.
+- Φορτίο του M4 = CPU stress στον fog-a (`experiments/m4_ctrl.sh`, σενάρια `m4-ctrl-n10/n25`) και όχι
+  open-loop: οι ψευδο-clients δεν ακολουθούν ακόμα το GWINFO.
+**Αποτέλεσμα:** n10: απόφαση 4,1 s μετά το stress, downtime 1 ms, 10/10 GWINFO, PDR 100%, κενό max 10,19 s.
+n25 μετά τη διόρθωση: 1 απόφαση και μετά `no_clients`, downtime 1 ms, 25/25 GWINFO, FORWARD 15 s (quiet),
+PDR 100%, 0 απώλειες/διπλότυπα, 0 failovers, κενό max 10,32 s. Το GWINFO στάλθηκε 1–4 φορές ανά client
+(3×1, 6×2, 9×3, 7×4): ο αισθητήρας «φαίνεται» στον fog-b μόνο με το επόμενο PUBLISH (ως 10 s), οπότε στο
+μεταξύ φεύγουν επαναλήψεις ανά 2 s. Περιττά downlink μηνύματα που μετρούν στο overhead (πιθανόν και στα
+18 retx έναντι 4 του πρώτου run).
+**Εναλλακτικές:** ο client να επιβεβαιώνει το GWINFO (νέο μήνυμα, εκτός MQTT-SN)· ο controller να αγνοεί
+απαντήσεις busy (ο θόρυβος θα έμενε και τα `clients` θα ήταν λάθος στα γραφήματα).
+
 ---
 
 ## Ανοιχτά [TBD] από τη SPEC v1
