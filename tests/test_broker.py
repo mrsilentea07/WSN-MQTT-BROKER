@@ -454,3 +454,30 @@ def test_fake_sensor_qos1_end_to_end():
     stats, docs, _ = asyncio.run(end_to_end(5, qos=1))
     assert stats == {"sent": 5, "acked": 5, "failed": 0}
     assert len(docs) == 5
+
+
+def test_forwarded_datagram_does_not_stop_gwinfo_retries(capsys):
+    """#D21: a PUBLISH that reaches fog-b through FORWARD means the client still talks to the
+    old broker, so it has not seen our GWINFO yet: keep retrying."""
+    t = [2000]
+    b = Broker("fog-b", 2, SUB, clock=lambda: t[0], gw_addr="fd01::11")
+    b.import_state(busy_broker().export_state())
+    b.announce(["n2"])
+    out = b.handle(encode(Publish(1, 103, payload(2, 103))), S2, forwarded=True)
+    assert any(isinstance(decode(d), Puback) for d, dst in out if dst == S2)  # still served
+    assert "announce_ok" not in capsys.readouterr().out
+    t[0] += ANNOUNCE_RETRY_MS
+    assert [dst for _, dst in b.announce_due()] == [S2]          # GWINFO again
+    send(b, Publish(1, 104, payload(2, 104)), S2)                # now straight from n2
+    assert "announce_ok - client=n2 tries=2" in capsys.readouterr().out
+
+
+def test_served_clients_leaves_out_frozen_ones():
+    """#D21: /metrics `clients` must drop to 0 once all clients are frozen for a migration,
+    so the controller does not ask for the same migration again during FORWARD."""
+    b = busy_broker()                                    # n2, n3 ACTIVE
+    assert b.served_clients() == 2
+    b.freeze(["n2"])
+    assert b.served_clients() == 1
+    b.state.clients["n3"].state = "LOST"
+    assert b.served_clients() == 0

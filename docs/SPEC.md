@@ -333,7 +333,7 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
   `cpus` του compose (fog: 1.0 core). Μετρά και φόρτο άλλων διεργασιών του container (π.χ. stress).
 - `busy_pct`: % του τελευταίου δευτερολέπτου που ο worker του broker επεξεργαζόταν datagrams.
 - `mem_mb`: cgroup `memory.current`.
-- `clients`: sessions σε ACTIVE (`clients_total` μαζί με LOST).
+- `clients`: sessions σε ACTIVE που δεν είναι frozen για migration (#D21)· `clients_total` = όλα τα sessions (μαζί με LOST και frozen).
 - `queue_len`: datagrams που περιμένουν τον worker (όριο `QUEUE_MAX` = 1000· πάνω από αυτό drop
   `reason=queue_full`, μετρά στο `dropped`).
 - `rx_rate`: datagrams/s στα τελευταία 5 s.

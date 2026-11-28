@@ -495,7 +495,7 @@ class MigrationTarget:
             except (KeyError, TypeError, ValueError):
                 self._log("mig_phase", mig_id=mig_id, phase="forward_bad")
                 return None
-            self.out_now += self.broker.handle(data, src)
+            self.out_now += self.broker.handle(data, src, forwarded=True)
             return None
         if kind == "RELEASE":
             self._log("mig_phase", mig_id=mig_id, phase="release", clients=len(self.clients))

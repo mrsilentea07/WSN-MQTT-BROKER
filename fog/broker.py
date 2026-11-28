@@ -168,8 +168,12 @@ class Broker:
         return encode(msg), addr
 
     # -- entry point -------------------------------------------------------
-    def handle(self, data: bytes, addr: Addr) -> list[Send]:
-        """One datagram from `addr` -> datagrams to send (replies and forwards)."""
+    def handle(self, data: bytes, addr: Addr, *, forwarded: bool = False) -> list[Send]:
+        """One datagram from `addr` -> datagrams to send (replies and forwards).
+
+        forwarded=True: it came from the old broker during FORWARD (SPEC §5.3), not straight from
+        the client. It proves the client is alive, not that our GWINFO reached it, so it does not
+        stop the GWINFO retries (#D21)."""
         addr = (addr[0], addr[1])
         if self._frozen and self._by_addr.get(addr) in self._frozen:
             self.held.append((data, addr))       # migration in progress (SPEC §5.3 FREEZE)
@@ -182,7 +186,10 @@ class Broker:
         self._log("rx", type=msg.TYPE.name, src=f"[{addr[0]}]:{addr[1]}")
 
         if isinstance(msg, Connect):
-            return self._on_connect(msg, addr)
+            sends = self._on_connect(msg, addr)
+            if not forwarded:
+                self._arrived(msg.client_id)
+            return sends
 
         client = self._client_at(addr)
         if client is None:
@@ -191,7 +198,8 @@ class Broker:
         if client.state == "LOST":
             self._log("drop", reason="client_lost", client=client.client_id)
             return []
-        self._arrived(client.client_id)
+        if not forwarded:
+            self._arrived(client.client_id)
         client.last_seen_ms = self.clock()
         client.stats["rx"] += 1
 
@@ -232,6 +240,11 @@ class Broker:
         """Stop processing these clients: their datagrams go to self.held."""
         self._frozen = set(client_ids)
         self._log("freeze", clients=len(client_ids))
+
+    def served_clients(self) -> int:
+        """ACTIVE clients this broker really serves: not frozen for a migration (#D21)."""
+        return sum(1 for cid, c in self.state.clients.items()
+                   if c.state == "ACTIVE" and cid not in self._frozen)
 
     def take_held(self) -> list[tuple[bytes, Addr]]:
         """Held datagrams so far (and forget them): the source forwards them."""
@@ -341,7 +354,6 @@ class Broker:
             session.topics = old.topics
         self.state.clients[msg.client_id] = session
         self._by_addr[addr] = msg.client_id
-        self._arrived(msg.client_id)
         self._changed()
         session.stats["rx"] += 1
         return [self._reply(Connack(ReturnCode.ACCEPTED), addr, session)]
@@ -490,10 +502,9 @@ def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str]
     """HTTP routes of the agent (SPEC §6). POST /migrate only when `migration` is given."""
 
     def metrics(_body: dict | None) -> tuple[int, dict]:
-        clients = broker.state.clients.values()
         return 200, proto.metrics.snapshot(
             node=broker.node, ts_ms=wall_ms(), state=state(),
-            clients=sum(1 for c in clients if c.state == "ACTIVE"),
+            clients=broker.served_clients(),
             clients_total=len(broker.state.clients),
             queue_len=proto.queue.qsize(), queue_max=proto.queue.maxsize,
             proc_cost_ms=proto.proc_cost_ms, version=broker.state.version)
