@@ -107,3 +107,42 @@ def test_worker_applies_cost_and_records_latency():
     assert stats == {"sent": 3, "acked": 3, "failed": 0}
     assert snap["processed"] >= 5                      # CONNECT, REGISTER, 3 PUBLISH
     assert snap["proc_latency_ms_p50"] >= 5
+
+
+def test_metrics_answer_while_the_worker_pays_a_big_cost():
+    """#D24: with 300 ms per datagram and a full queue the agent must still answer at once
+    (before, the busy loop ran in the event loop and /metrics took seconds)."""
+    import socket
+    import time
+
+    from fog.broker import serve
+
+    async def run():
+        broker = Broker("fog-a", 1, None)
+        tr, proto = await serve(broker, host="::1", port=0, proc_cost_ms=300)
+        server = await serve_http(agent_routes(broker, proto, lambda: "ACTIVE"), host="::1", port=0)
+        hport = server.sockets[0].getsockname()[1]
+        udp = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        for _ in range(10):                                # ~3 s of work queued
+            udp.sendto(b"\x02\x16", ("::1", tr.get_extra_info("sockname")[1]))
+        udp.close()
+        await asyncio.sleep(0.05)
+        t0 = time.perf_counter()
+        status, m = await asyncio.wait_for(_get(hport, "/metrics"), 1.0)
+        took = time.perf_counter() - t0
+        server.close()
+        tr.close()
+        return status, m, took
+
+    status, m, took = asyncio.run(run())
+    assert status == 200 and m["queue_len"] >= 5
+    assert took < 0.5
+
+
+async def _get(port, path):
+    reader, writer = await asyncio.open_connection("::1", port)
+    writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+    raw = await reader.read()
+    writer.close()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    return int(head.split()[1]), json.loads(body)

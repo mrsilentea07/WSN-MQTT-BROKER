@@ -16,7 +16,8 @@ source, adopt on the destination (#D19).
 Load (SPEC §6, #D13): received datagrams wait in a bounded queue (QUEUE_MAX, full -> drop
 reason=queue_full) and one worker processes them in order. Each datagram costs PROC_COST_MS of
 CPU (busy loop, default 0 = off), so the work grows with the message rate and a broker can
-really saturate: queue, latency and CPU rise together. /metrics, /health and /config
+really saturate: queue, latency and CPU rise together. The busy loop runs in a worker thread (#D24): in the
+event loop it blocked the agent, and an overloaded broker looked "unreachable" to the controller. /metrics, /health and /config
 (change PROC_COST_MS at run time) are served on HTTP port AGENT_PORT (fog/agent.py).
 
 The protocol logic (Broker.handle) is pure: bytes in, list of (bytes, address) out,
@@ -510,7 +511,10 @@ class BrokerProtocol(asyncio.DatagramProtocol):
         while True:
             data, addr, t_rx = await self.queue.get()
             t0 = time.perf_counter()
-            burn(self.proc_cost_ms)
+            if self.proc_cost_ms > 0:
+                # in a worker thread, so the event loop (HTTP agent, ticker) keeps running while
+                # the cost is paid; datagrams are still handled one at a time, in order (#D24)
+                await asyncio.to_thread(burn, self.proc_cost_ms)
             for out, dst in self.broker.handle(data, addr):
                 self.transport.sendto(out, dst)
             t1 = time.perf_counter()
