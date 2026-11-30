@@ -127,6 +127,18 @@ def test_parse_run_row(tmp_path):
     assert row["ctrl_decisions"] == 1 and row["ol_sent"] == ""
 
 
+def test_b1_redirect_counts_as_a_move(tmp_path):
+    rdir = make_run(tmp_path)
+    with open(os.path.join(rdir, "docker-fog-a.log"), "w") as f:      # B1: no agent migration
+        f.write("1040000 broker fog-a redirect - gw_addr=fd01::11 gw_id=2 clients=0\n"
+                "1050000 broker fog-a redirect - gw_addr=fd01::11 gw_id=2 clients=2\n")
+    _, row = parse(rdir)
+    assert (row["move_kind"], row["migrations"], row["mig_downtime_ms"]) == ("redirect", 1, "")
+    assert row["gap_mig_max_ms"] == 40000 and row["loss_mig"] == 1   # same moment as above
+    _, mig_row = parse(make_run(tmp_path, stamp="20261127-150000"))
+    assert mig_row["move_kind"] == "mig"
+
+
 def test_run_without_migration_has_empty_migration_columns(tmp_path):
     rdir = make_run(tmp_path)
     os.remove(os.path.join(rdir, "docker-fog-a.log"))

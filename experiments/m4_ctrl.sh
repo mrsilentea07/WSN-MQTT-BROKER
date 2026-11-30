@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# M4 (plan Sat 28 Nov): migration decided by the controller (CTRL_MODE=MIG), not by hand.
+# M4 (plan Sat 28 Nov): migration decided by the controller, not by hand. Same phases for every
+# system (plan Mon 30 Nov): CTRL_MODE=B0 (controller only logs), B1 (POST /redirect, sensors built
+# with FULL_RECONNECT=1) or MIG (POST /migrate).
 # Runs on a stack that is already up (experiments/run.sh with LOAD=m4_ctrl), every sensor on fog-a.
 #   P0 baseline   no load
 #   P1 stress     CPU stress STRESS (of one core) inside fog-a: cpu_pct > HIGH, so the controller
@@ -32,5 +34,10 @@ mark p2_recovery duration_s="$P2"
 sleep "$P2"
 mark end
 
-# The run counts as done only if the controller really asked for a migration and it was accepted.
-grep -q "migrate_req .*accepted=1" logs/controller.log || { echo "no accepted migrate_req" >&2; exit 1; }
+# The run counts as done only if the controller decided, and (B1/MIG) the source accepted it.
+case "${CTRL_MODE:-B0}" in
+  MIG) want="migrate_req .*accepted=1" ;;
+  B1)  want="redirect_req .*accepted=1" ;;
+  *)   want="decide .*action=none" ;;
+esac
+grep -q "$want" logs/controller.log || { echo "no '$want' in controller.log" >&2; exit 1; }

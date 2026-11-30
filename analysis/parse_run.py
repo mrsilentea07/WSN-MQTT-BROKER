@@ -20,6 +20,8 @@ Definitions (SPEC §9):
   before the migration and the first one after it; max and mean over the sensors. Without any
   effect of the migration this equals the publish interval (10 s).
 - loss_mig: PUBLISHes sent in [migration - 10 s, migration + 10 s] that ended in pub_fail.
+- move_kind: "mig" (live migration, moment = source `activated`) or "redirect" (B1, #D22, moment =
+  the source broker `redirect` line, no downtime/size columns). Only the first move is used.
 - energy: Energest TX/RX radio time (ms) between the first and the last `energest` line in the
   window (they are cumulative); stats counters the same way.
 """
@@ -49,7 +51,7 @@ NODE_COLUMNS = ["scenario", "run", "node", "sent", "acked", "failed", "pending",
 RUN_COLUMNS = ["scenario", "run", "commit", "ok", "sensors", "load", "ctrl_mode", "publish_qos",
                "full_reconnect", "window_s", "sent", "acked", "failed", "pending", "retx", "recv",
                "dups", "pdr", "rtt_avg_ms", "rtt_p50_ms", "rtt_p95_ms", "rtt_max_ms", "gwinfo",
-               "failovers", "tx_ms_avg", "migrations", "mig_aborts", "mig_downtime_ms",
+               "failovers", "tx_ms_avg", "move_kind", "migrations", "mig_aborts", "mig_downtime_ms",
                "mig_size_bytes", "mig_rounds", "mig_forwarded", "mig_forward_ms",
                "mig_duration_ms", "gap_mig_max_ms", "gap_mig_avg_ms", "loss_mig",
                "ol_sent", "ol_lost", "ctrl_decisions"]
@@ -204,14 +206,24 @@ class Migration:
     activated_wall_ms: int | None = None
     done: dict[str, str] | None = None
     aborted: str | None = None
+    kind: str = "mig"                     # "mig" (live migration) or "redirect" (B1, #D22)
 
 
 def parse_migrations(lines_by_node: dict[str, list[str]]) -> list[Migration]:
-    """Source-side view of every migration: mig_start, mig_phase activated, mig_done/mig_abort."""
+    """Source-side view of every migration: mig_start, mig_phase activated, mig_done/mig_abort.
+    A B1 redirect (broker `redirect clients=N`, N > 0) counts as a move too, kind="redirect":
+    its moment is the redirect line, it has no downtime/size of its own."""
     migs: dict[str, Migration] = {}
     for node, lines in lines_by_node.items():
         for line in lines:
             parts = line.split()
+            if len(parts) >= 4 and parts[1] == "broker" and parts[3] == "redirect":
+                f = fields(line)
+                if int(f.get("clients", 0)) > 0:
+                    mid = f"redirect-{parts[0]}"
+                    migs[mid] = Migration(mid, node, int(parts[0]), int(parts[0]),
+                                          {"clients": f["clients"]}, kind="redirect")
+                continue
             if len(parts) < 4 or parts[1] != "agent":
                 continue
             event, f = parts[3], fields(line)
@@ -349,6 +361,7 @@ def parse(run_dir: str) -> tuple[list[dict], dict]:
         "rtt_avg_ms": avg, "rtt_p50_ms": p50, "rtt_p95_ms": p95, "rtt_max_ms": mx,
         "gwinfo": sum(n["gwinfo"] for n in nodes), "failovers": sum(n["failovers"] for n in nodes),
         "tx_ms_avg": round(mean(tx), 1) if tx else "",
+        "move_kind": first.kind if first else "",
         "migrations": len(done), "mig_aborts": sum(1 for m in migs if m.aborted),
         "mig_downtime_ms": d.get("downtime_ms", ""), "mig_size_bytes": d.get("size_bytes", ""),
         "mig_rounds": d.get("rounds", ""), "mig_forwarded": d.get("forwarded", ""),

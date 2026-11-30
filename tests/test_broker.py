@@ -414,6 +414,47 @@ def test_announce_without_gw_addr_raises():
         busy_broker().announce()
 
 
+# --- B1: redirect without state (#D22) ---------------------------------------
+
+def test_redirect_sends_gwinfo_to_dst_and_forgets_sessions(capsys):
+    b = busy_broker()
+    b.state.clients["n3"].state = "LOST"
+    v = b.state.version
+    out = b.redirect("fd01::11", 2)
+    assert [(decode(d), dst) for d, dst in out] == [(GwInfo(2, "fd01::11"), S2)]
+    assert list(b.state.clients) == ["n3"]                # only the LOST one stays
+    assert b.state.version == v + 1
+    assert "redirect - gw_addr=fd01::11 gw_id=2 clients=1" in capsys.readouterr().out
+
+
+def test_redirected_client_gets_gwinfo_again_until_it_connects(capsys):
+    b = busy_broker()
+    b.redirect("fd01::11", 2, ["n2"])
+    replies, fwd = send(b, Publish(1, 103, payload(2, 103)), S2)   # GWINFO was lost
+    assert replies == [GwInfo(2, "fd01::11")] and fwd == []
+    assert "redirect_again - client=n2" in capsys.readouterr().out
+    assert send(b, Connect("n2"), S2)[0] == [Connack(ReturnCode.ACCEPTED)]   # failover back here
+    replies, _ = send(b, Pingreq(), S2)
+    assert replies == [Pingresp()]                        # served normally again
+
+
+def test_redirect_route():
+    from fog.broker import agent_routes
+    b = busy_broker()
+    sent = []
+    routes = agent_routes(b, None, lambda: "ACTIVE", None, sent.append)
+    r = routes[("POST", "/redirect")]
+    assert r({"dst": 5})[0] == 400
+    assert r({"dst": "fd01::11", "clients": ["n9"]})[1]["reason"] == "unknown_clients"
+    assert r({"dst": "fd01::11", "dst_gw_id": 2}) == (200, {"accepted": True, "reason": "ok",
+                                                          "clients": 2})
+    assert len(sent[0]) == 2
+    assert r({"dst": "fd01::11"})[1]["reason"] == "no_clients"
+    busy = agent_routes(busy_broker(), None, lambda: "PRECOPY", None, sent.append)
+    assert busy[("POST", "/redirect")]({"dst": "fd01::11"})[1]["reason"] == "busy"
+    assert ("POST", "/redirect") not in agent_routes(b, None, lambda: "ACTIVE")
+
+
 # --- end to end over UDP ---------------------------------------------------
 
 class Collector(asyncio.DatagramProtocol):

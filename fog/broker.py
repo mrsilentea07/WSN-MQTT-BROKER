@@ -153,6 +153,7 @@ class Broker:
         self._announcing: dict[str, tuple[int, int]] = {}      # client_id -> (sent, next_ms)
         self._frozen: set[str] = set()                         # migration: not processed here
         self.held: list[tuple[bytes, Addr]] = []               # their datagrams, in arrival order
+        self._redirected: dict[Addr, tuple[str, int, str]] = {}  # B1: addr -> (cid, gw_id, gw_addr)
 
     # -- helpers -----------------------------------------------------------
     def _log(self, event: str, seq: int | None = None, **fields: object) -> None:
@@ -184,6 +185,13 @@ class Broker:
             self._log("drop", reason=e.reason, src=f"[{addr[0]}]:{addr[1]}")
             return []
         self._log("rx", type=msg.TYPE.name, src=f"[{addr[0]}]:{addr[1]}")
+
+        if addr in self._redirected:
+            if not isinstance(msg, Connect):      # B1: our GWINFO was lost, send it again
+                cid, gw_id, gw_addr = self._redirected[addr]
+                self._log("redirect_again", client=cid, gw_addr=gw_addr, type=msg.TYPE.name)
+                return [self._reply(GwInfo(gw_id, gw_addr), addr, None)]
+            del self._redirected[addr]            # it chose to connect here after all
 
         if isinstance(msg, Connect):
             sends = self._on_connect(msg, addr)
@@ -296,6 +304,29 @@ class Broker:
         self._changed()
         self._log("state_adopt", version=self.state.version, clients=len(incoming.clients))
         return list(incoming.clients)
+
+    # -- B1 redirect without state (#D22) -------------------------------------
+    def active_clients(self) -> list[str]:
+        return [cid for cid, c in self.state.clients.items() if c.state == "ACTIVE"]
+
+    def redirect(self, dst_addr: str, dst_gw_id: int,
+                 client_ids: list[str] | None = None) -> list[Send]:
+        """B1: send these ACTIVE clients a unicast GWINFO towards dst_addr and forget their
+        sessions (no state moves). A B1 sensor (FULL_RECONNECT=1) then CONNECTs + REGISTERs at
+        dst. Anything a redirected client still sends here (GWINFO lost) gets the GWINFO again."""
+        ids = self.active_clients() if client_ids is None else client_ids
+        sends = []
+        for cid in ids:
+            c = self.state.clients.pop(cid)
+            addr = (c.addr, c.port)
+            self._by_addr.pop(addr, None)
+            self._announcing.pop(cid, None)
+            self._redirected[addr] = (cid, dst_gw_id, dst_addr)
+            sends.append(self._reply(GwInfo(dst_gw_id, dst_addr), addr, None))
+        if ids:
+            self._changed()
+        self._log("redirect", gw_addr=dst_addr, gw_id=dst_gw_id, clients=len(ids))
+        return sends
 
     def announce(self, client_ids: list[str] | None = None) -> list[Send]:
         """Unicast GWINFO "I am your broker now" to ACTIVE clients (SPEC §3.5, #D3)."""
@@ -498,8 +529,10 @@ async def serve(broker: Broker, host: str = "::", port: int = 1884, *,
 
 
 def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str],
-                 migration: MigrationSource | None = None) -> Routes:
-    """HTTP routes of the agent (SPEC §6). POST /migrate only when `migration` is given."""
+                 migration: MigrationSource | None = None,
+                 send_paced_bg: Callable[[list[Send]], None] | None = None) -> Routes:
+    """HTTP routes of the agent (SPEC §6). POST /migrate only when `migration` is given,
+    POST /redirect (B1, #D22) only when `send_paced_bg` is given (it sends the GWINFOs)."""
 
     def metrics(_body: dict | None) -> tuple[int, dict]:
         return 200, proto.metrics.snapshot(
@@ -529,7 +562,37 @@ def agent_routes(broker: Broker, proto: BrokerProtocol, state: Callable[[], str]
                       ("POST", "/config"): config}
     if migration is not None:
         routes[("POST", "/migrate")] = migrate_route(migration)
+    if send_paced_bg is not None:
+        routes[("POST", "/redirect")] = redirect_route(broker, state, send_paced_bg)
     return routes
+
+
+def redirect_route(broker: Broker, state: Callable[[], str],
+                   send_paced_bg: Callable[[list[Send]], None]):
+    """POST /redirect {"dst": "fd01::11", "dst_gw_id": 2, "clients": "all"} (B1, #D22).
+    Answers like /migrate: {"accepted", "reason": ok|busy|no_clients|unknown_clients, "clients"}."""
+
+    def redirect(body: dict | None) -> tuple[int, dict]:
+        body = body or {}
+        dst, gw_id, clients = body.get("dst"), body.get("dst_gw_id", 0), body.get("clients", "all")
+        if not isinstance(dst, str) or not dst or not isinstance(gw_id, int) \
+                or not 0 <= gw_id <= 255:
+            return 400, {"error": "bad_value", "accepted": False}
+        if clients != "all" and not (isinstance(clients, list)
+                                     and all(isinstance(c, str) for c in clients)):
+            return 400, {"error": "bad_clients", "accepted": False}
+        if state() != "ACTIVE":                   # a migration runs: do not touch its clients
+            return 200, {"accepted": False, "reason": "busy", "clients": 0}
+        active = broker.active_clients()
+        ids = active if clients == "all" else clients
+        if clients != "all" and set(ids) - set(active):
+            return 200, {"accepted": False, "reason": "unknown_clients", "clients": 0}
+        if not ids:
+            return 200, {"accepted": False, "reason": "no_clients", "clients": 0}
+        send_paced_bg(broker.redirect(dst, gw_id, ids))
+        return 200, {"accepted": True, "reason": "ok", "clients": len(ids)}
+
+    return redirect
 
 
 def node_state(source: MigrationSource, target: MigrationTarget) -> str:
@@ -597,8 +660,15 @@ async def main() -> None:
                              send_paced=lambda sends: send_paced(transport, sends))
     mig = await serve_migration(target, port=mig_port) if mig_port else None
     agent_port = int(os.environ.get("AGENT_PORT", AGENT_PORT))
+    bg: set[asyncio.Task] = set()
+
+    def send_paced_bg(sends: list[Send]) -> None:      # B1 GWINFOs, 50 ms apart (#D11)
+        t = asyncio.get_running_loop().create_task(send_paced(transport, sends))
+        bg.add(t)
+        t.add_done_callback(bg.discard)
+
     routes = agent_routes(broker, proto, lambda: node_state(source, target),
-                          source if mig_port else None)
+                          source if mig_port else None, send_paced_bg)
     http = await serve_http(routes, port=agent_port) if agent_port else None
     log_event("broker", node, "start", gw_id=gw_id, port=port,
               subscriber=f"[{sub[0]}]:{sub[1]}", snapshot=snap_path or "-",

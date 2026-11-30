@@ -12,7 +12,7 @@
 #                   the load phases on the running stack (e.g. m3_b0); its settings come from the same file
 #   DURATION_S      run length for LOAD=idle (default 300)
 #   READY_TIMEOUT_S how long to wait for all sensors to be ACTIVE (default 600)
-#   + any compose variable: CTRL_MODE, FULL_RECONNECT, PUBLISH_QOS, PROC_COST_MS, TUN_PACE_MS, ...
+#   + any compose variable: COMPOSE_PROFILES=fog-c (3rd fog node, with NODES), CTRL_MODE, FULL_RECONNECT, PUBLISH_QOS, PROC_COST_MS, TUN_PACE_MS, ...
 #
 # Results: experiments/results/<NAME>/<YYYYmmdd-HHMMSS>/ (gitignored):
 #   logs/*.log (motes, subscriber, controller, loadgen, runner ...), docker-<service>.log (broker and
@@ -58,7 +58,8 @@ active_count() {   # distinct sensors that reached ACTIVE at least once
 collect() {
   mkdir -p "$OUT/logs"
   cp logs/*.log "$OUT/logs/" 2>/dev/null || true
-  for svc in cooja fog-a fog-b controller subscriber loadgen; do
+  for svc in cooja fog-a fog-b fog-c controller subscriber loadgen; do
+    docker inspect "$svc" >/dev/null 2>&1 || continue   # e.g. fog-c without its profile
     docker logs "$svc" > "$OUT/docker-$svc.log" 2>&1 || true
   done
   cp "$SCEN" "$OUT/scenario.env"
@@ -92,7 +93,7 @@ if compgen -G "logs/*.log" >/dev/null; then
   say "old logs moved to experiments/results/_previous/$STAMP/"
 fi
 mkdir -p logs
-docker volume rm -f fog-a-state fog-b-state >/dev/null
+docker volume rm -f fog-a-state fog-b-state fog-c-state >/dev/null
 
 # 2. up (collect + down happen on any exit from here on, also Ctrl-C)
 trap finish EXIT

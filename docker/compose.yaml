@@ -111,6 +111,25 @@ services:
       wsnfog:
         ipv6_address: fd01::11
 
+  # Third fog node (SPEC §2), only with COMPOSE_PROFILES=fog-c (and NODES including it).
+  fog-c:
+    <<: *fog-node
+    profiles: ["fog-c"]
+    container_name: fog-c
+    hostname: fog-c
+    environment:
+      <<: *python-env
+      GW_ID: "3"
+      GW_ADDR: "fd01::12"
+      SNAPSHOT_FILE: ${SNAPSHOT_FILE-/state/broker.json}
+      PROC_COST_MS: ${PROC_COST_MS:-0}
+    volumes:
+      - ..:/app:ro
+      - fog-c-state:/state
+    networks:
+      wsnfog:
+        ipv6_address: fd01::12
+
   controller:
     <<: *python-node
     container_name: controller
@@ -119,8 +138,9 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"        # logs/controller.log owned by you
     environment:
       <<: *python-env
-      NODES: "fog-a=fd01::10,fog-b=fd01::11"
-      CTRL_MODE: ${CTRL_MODE:-B0}          # B0/B1 = log only, MIG = POST /migrate (SPEC §5.2)
+      NODES: ${NODES:-fog-a=fd01::10,fog-b=fd01::11}   # + ",fog-c=fd01::12" with COMPOSE_PROFILES=fog-c
+      CTRL_MODE: ${CTRL_MODE:-B0}          # B0 = log only, B1 = POST /redirect (#D22), MIG = POST /migrate (SPEC §5.2)
+      GAIN_CHECK: ${GAIN_CHECK:-1}         # 1 = no move that only shifts the overload (#D23)
       LOAD_METRIC: ${LOAD_METRIC:-cpu_pct} # #D14
       HIGH: ${HIGH:-70}
       LOW: ${LOW:-40}
@@ -181,3 +201,5 @@ volumes:
     name: fog-a-state    # broker snapshot of fog-a (fog/persist.py)
   fog-b-state:
     name: fog-b-state
+  fog-c-state:
+    name: fog-c-state

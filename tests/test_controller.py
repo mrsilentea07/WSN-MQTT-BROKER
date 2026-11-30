@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from controller.controller import (Controller, Params, fetch_metrics, parse_nodes,
-                                   request_migration, run)
+                                   request_migration, request_redirect, run)
 from fog.agent import serve_http
 from fog.eventlog import format_event
 
@@ -143,7 +143,7 @@ def test_unreachable_node_resets_and_is_never_a_target():
 
 
 def test_other_metric_and_missing_metric():
-    c, rec = make(n_samples=1, metric="busy_pct")
+    c, rec = make(n_samples=1, metric="busy_pct", gain_check=False)   # all load is client load
     d = c.step({"fog-a": m(10, busy=99), "fog-b": m(99, busy=1)}, 0)
     assert (d.src, d.dst) == ("fog-a", "fog-b")
     c2, rec2 = make(n_samples=1, metric="nope")
@@ -222,3 +222,53 @@ def test_run_loop_mig_mode_with_fake_metrics():
     assert rec.named("decide")[0]["action"] == "migrate"
     assert rec.named("migrate_req")[0]["accepted"] == 1
     assert len(rec.named("sample")) == 12
+
+
+# --- gain check (#D23) and B1 redirect (#D22) -----------------------------------
+
+def test_no_gain_when_the_clients_would_overload_the_destination():
+    c, rec = make(n_samples=1)
+    # fog-a is loaded by its own clients (busy 75): moving them only moves the overload
+    assert c.step({"fog-a": m(80, busy=75), "fog-b": m(5), "fog-c": m(10)}, 0) is None
+    assert c.step({"fog-a": m(80, busy=75), "fog-b": m(5), "fog-c": m(10)}, 1) is None
+    (ng,) = rec.named("no_gain")                          # logged once per episode
+    assert (ng["src"], ng["dst"], ng["predicted"]) == ("fog-a", "fog-b", 80.0)
+    # load from something else (CPU stress, busy 2): the move helps
+    d = c.step({"fog-a": m(80, busy=2), "fog-b": m(5), "fog-c": m(10)}, 2)
+    assert d is not None and d.dst == "fog-b"
+    assert rec.named("decide")[0]["predicted"] == 7.0
+
+
+def test_gain_check_off_allows_ping_pong_moves():
+    c, rec = make(n_samples=1, gain_check=False)
+    assert c.step({"fog-a": m(80, busy=75), "fog-b": m(5), "fog-c": m(10)}, 0) is not None
+    assert Params.from_env({"GAIN_CHECK": "0"}).gain_check is False
+
+
+def test_gw_id_is_position_in_nodes_and_b1_action():
+    c, rec = make(n_samples=1, mode="B1")
+    d = c.step({"fog-a": m(5), "fog-b": m(5), "fog-c": m(90)}, 0)
+    assert (d.src, d.dst, d.dst_gw_id) == ("fog-c", "fog-a", 1)
+    assert rec.named("decide")[0]["action"] == "redirect"
+
+
+def test_request_redirect():
+    async def go():
+        seen = []
+
+        def redirect(body):
+            seen.append(body)
+            return 200, {"accepted": True, "reason": "ok", "clients": 5}
+        rec = Rec()
+        srv = await serve_http({("POST", "/redirect"): redirect}, host="::1", port=0)
+        port = srv.sockets[0].getsockname()[1]
+        c = Controller({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=1, mode="B1"), rec)
+        d = c.step({"fog-a": m(90), "fog-b": m(1)}, 0)
+        await request_redirect(d, port, 1.0, rec)
+        srv.close()
+        await srv.wait_closed()
+        return seen, rec
+    seen, rec = asyncio.run(go())
+    assert seen == [{"dst": "::1", "dst_gw_id": 2, "clients": "all"}]
+    (r,) = rec.named("redirect_req")
+    assert (r["accepted"], r["clients"], r["reason"]) == (1, 5, "ok")

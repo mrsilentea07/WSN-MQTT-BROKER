@@ -8,19 +8,26 @@ Decision rule (one step per sampling round):
   * Source = the overloaded node with the highest load that has ACTIVE clients
     (nothing to move otherwise).
   * Destination = the reachable node with the lowest load, if that load < LOW.
+  * Gain check (GAIN_CHECK=1, #D23): the clients bring their own work (busy_pct of the source)
+    with them, so the destination would end at about dst_load + src busy_pct. If that is not
+    below HIGH, moving only shifts the overload (ping-pong): log no_gain, do nothing.
   * After a decision: COOLDOWN_S with no new decision (for every node), and every count
     restarts, so the effect of the migration is measured on fresh samples (no ping-pong).
 
 Modes (CTRL_MODE):
-  * B0 / B1: log only (`decide ... action=none`); the brokers are left alone.
+  * B0: log only (`decide ... action=none`); the brokers are left alone.
+  * B1: POST http://[src]:8000/redirect {"dst", "dst_gw_id", "clients": "all"} (#D22): GWINFO
+    towards dst without state, the sensors CONNECT + REGISTER again there.
   * MIG: POST http://[src]:8000/migrate {"mig_id", "dst", "clients": "all"} (SPEC §5.2).
+GwId of a node = its position in NODES (fog-a=1, fog-b=2, fog-c=3, SPEC §2).
 
 Log (SPEC §8, component `controller`, node `ctrl`, stdout + LOG_FILE):
   sample node= load= ... | decide src= dst= ... | cooldown src= remaining_s= | no_target src=
-  | no_clients src= | migrate_req src= dst= mig_id= status= accepted=
+  | no_clients src= | no_gain src= dst= predicted= | migrate_req / redirect_req src= dst=
+  mig_id= status= accepted=
 
 Environment: NODES ("fog-a=fd01::10,fog-b=fd01::11"), CTRL_MODE, LOAD_METRIC, HIGH, LOW,
-N_SAMPLES, COOLDOWN_S, PERIOD_S, AGENT_PORT, HTTP_TIMEOUT_S, LOG_FILE.
+N_SAMPLES, COOLDOWN_S, GAIN_CHECK, PERIOD_S, AGENT_PORT, HTTP_TIMEOUT_S, LOG_FILE.
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ from fog.eventlog import LineSink, format_event
 
 NODE = "ctrl"
 MODES = ("B0", "B1", "MIG")
+ACTIONS = {"B0": "none", "B1": "redirect", "MIG": "migrate"}
 SAMPLE_FIELDS = ("cpu_pct", "busy_pct", "mem_mb", "clients", "queue_len", "rx_rate",
                  "proc_latency_ms_p95", "dropped")
 
@@ -51,6 +59,7 @@ class Params:
     cooldown_s: float = 30.0
     metric: str = "cpu_pct"
     mode: str = "B0"
+    gain_check: bool = True
 
     def __post_init__(self) -> None:
         if not 0 <= self.low < self.high:
@@ -66,14 +75,17 @@ class Params:
                    n_samples=int(env.get("N_SAMPLES", 3)),
                    cooldown_s=float(env.get("COOLDOWN_S", 30)),
                    metric=env.get("LOAD_METRIC", "cpu_pct"),
-                   mode=env.get("CTRL_MODE", "B0").upper())
+                   mode=env.get("CTRL_MODE", "B0").upper(),
+                   gain_check=env.get("GAIN_CHECK", "1") != "0")
 
 
 @dataclass
 class NodeView:
     name: str
     addr: str
+    gw_id: int = 0
     load: float | None = None          # None = no valid sample this round
+    busy: float = 0.0                  # busy_pct: the part of the load the clients cause
     clients: int = 0
     over: int = 0                      # consecutive samples > HIGH
     note: str = ""                     # last no_target/no_clients/cooldown logged (no repeats)
@@ -87,6 +99,7 @@ class Decision:
     dst_addr: str
     load: float
     dst_load: float
+    dst_gw_id: int = 0
     clients: str | list[str] = "all"
     mig_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
@@ -110,7 +123,8 @@ class Controller:
     def __init__(self, nodes: dict[str, str], params: Params, emit: Emit):
         self.p = params
         self.emit = emit
-        self.nodes = {name: NodeView(name, addr) for name, addr in nodes.items()}
+        self.nodes = {name: NodeView(name, addr, gw_id=i + 1)
+                      for i, (name, addr) in enumerate(nodes.items())}
         self.cooldown_until = 0.0
 
     def step(self, samples: dict[str, dict | None], now_s: float) -> Decision | None:
@@ -137,11 +151,16 @@ class Controller:
             self._note(src, "no_target", load=src.load, low=self.p.low)
             return None
         dst = min(targets, key=lambda v: (v.load, v.name))
+        predicted = round(dst.load + src.busy, 1)
+        if self.p.gain_check and predicted >= self.p.high:
+            self._note(src, "no_gain", dst=dst.name, load=src.load, dst_load=dst.load,
+                       busy=src.busy, predicted=predicted, high=self.p.high)
+            return None
 
-        d = Decision(src.name, dst.name, src.addr, dst.addr, src.load, dst.load)
+        d = Decision(src.name, dst.name, src.addr, dst.addr, src.load, dst.load, dst.gw_id)
         self.emit("decide", src=d.src, dst=d.dst, load=d.load, dst_load=d.dst_load,
-                  metric=self.p.metric, clients=d.clients, mig_id=d.mig_id, mode=self.p.mode,
-                  action="migrate" if self.p.mode == "MIG" else "none")
+                  busy=src.busy, predicted=predicted, metric=self.p.metric, clients=d.clients,
+                  mig_id=d.mig_id, mode=self.p.mode, action=ACTIONS[self.p.mode])
         self.cooldown_until = now_s + self.p.cooldown_s
         for v in self.nodes.values():
             v.over = 0
@@ -156,11 +175,15 @@ class Controller:
             except (KeyError, TypeError, ValueError):
                 load = None
         if load is None:
-            v.load, v.clients, v.over = None, 0, 0
+            v.load, v.busy, v.clients, v.over = None, 0.0, 0, 0
             self.emit("sample", node=v.name, reachable=0 if m is None else 1,
                       error="unreachable" if m is None else "no_metric")
             return
         v.load = load
+        try:
+            v.busy = float(m.get("busy_pct", 0) or 0)
+        except (TypeError, ValueError):
+            v.busy = 0.0
         v.clients = int(m.get("clients", 0) or 0)
         v.over = v.over + 1 if load > self.p.high else 0
         extra = {k: m[k] for k in SAMPLE_FIELDS if k in m and k != self.p.metric}
@@ -222,6 +245,21 @@ async def request_migration(d: Decision, port: int, timeout: float, emit: Emit) 
              error=type(e).__name__)
 
 
+async def request_redirect(d: Decision, port: int, timeout: float, emit: Emit) -> None:
+    """B1 mode: ask the source agent to send its clients to dst without state (#D22)."""
+    body = {"dst": d.dst_addr, "dst_gw_id": d.dst_gw_id, "clients": d.clients}
+    try:
+        status, resp = await http_json(d.src_addr, port, "POST", "/redirect", body, timeout)
+        accepted = bool(resp.get("accepted", False)) if status == 200 else False
+        emit("redirect_req", src=d.src, dst=d.dst, mig_id=d.mig_id, status=status,
+             accepted=int(accepted), clients=resp.get("clients", 0),
+             **({"reason": resp["reason"]} if "reason" in resp else {}),
+             **({"error": resp["error"]} if "error" in resp else {}))
+    except (OSError, asyncio.TimeoutError, ValueError, IndexError) as e:
+        emit("redirect_req", src=d.src, dst=d.dst, mig_id=d.mig_id, status=0, accepted=0,
+             error=type(e).__name__)
+
+
 async def run(nodes: dict[str, str], params: Params, emit: Emit, *, port: int = 8000,
               period_s: float = 1.0, timeout_s: float = 0.8, rounds: int = 0,
               clock: Callable[[], float] = time.monotonic, fetch=fetch_metrics) -> None:
@@ -234,8 +272,9 @@ async def run(nodes: dict[str, str], params: Params, emit: Emit, *, port: int = 
     while rounds == 0 or done < rounds:
         samples = await fetch(nodes, port, timeout_s)
         d = ctrl.step(samples, clock())
-        if d is not None and params.mode == "MIG":
-            t = asyncio.get_running_loop().create_task(request_migration(d, port, 2.0, emit))
+        if d is not None and params.mode != "B0":
+            req = request_migration if params.mode == "MIG" else request_redirect
+            t = asyncio.get_running_loop().create_task(req(d, port, 2.0, emit))
             tasks.add(t)
             t.add_done_callback(tasks.discard)
         done += 1
@@ -261,7 +300,8 @@ async def main() -> None:
     port = int(env.get("AGENT_PORT", 8000))
     period = float(env.get("PERIOD_S", 1.0))
     emit("start", mode=params.mode, metric=params.metric, high=params.high, low=params.low,
-         n=params.n_samples, cooldown_s=params.cooldown_s, period_s=period,
+         n=params.n_samples, cooldown_s=params.cooldown_s, gain_check=int(params.gain_check),
+         period_s=period,
          nodes=",".join(f"{k}={v}" for k, v in nodes.items()))
     await run(nodes, params, emit, port=port, period_s=period,
               timeout_s=float(env.get("HTTP_TIMEOUT_S", 0.8)))
