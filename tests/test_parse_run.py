@@ -139,6 +139,18 @@ def test_b1_redirect_counts_as_a_move(tmp_path):
     assert mig_row["move_kind"] == "mig"
 
 
+def test_every_move_counts_for_gap_and_loss(tmp_path):
+    rdir = make_run(tmp_path)
+    with open(os.path.join(rdir, "docker-fog-a.log"), "w") as f:      # two B1 moves
+        f.write("1025000 broker fog-a redirect - gw_addr=fd01::11 gw_id=2 clients=2\n"
+                "1050000 broker fog-a redirect - gw_addr=fd01::11 gw_id=2 clients=2\n")
+    nodes, row = parse(rdir)
+    assert row["migrations"] == 2
+    n2 = next(n for n in nodes if n["node"] == "n2")
+    assert n2["gap_mig_ms"] == 40000                     # 20.1 -> 60.1 s, the larger of the two
+    assert row["loss_mig"] == 1
+
+
 def test_run_without_migration_has_empty_migration_columns(tmp_path):
     rdir = make_run(tmp_path)
     os.remove(os.path.join(rdir, "docker-fog-a.log"))

@@ -17,11 +17,12 @@ Definitions (SPEC §9):
 - PDR, RTT, pending: as in analysis/m2_summary (a PUBLISH still in flight at the end is left out).
 - mig_downtime_ms: FREEZE -> ACTIVATE_ACK, from the agent (`mig_done downtime_ms=`).
 - gap_mig_max_ms / gap_mig_avg_ms: per sensor, time between the last reception at the subscriber
-  before the migration and the first one after it; max and mean over the sensors. Without any
+  before the migration and the first one after it; max and mean over sensors (and moves). Without any
   effect of the migration this equals the publish interval (10 s).
 - loss_mig: PUBLISHes sent in [migration - 10 s, migration + 10 s] that ended in pub_fail.
 - move_kind: "mig" (live migration, moment = source `activated`) or "redirect" (B1, #D22, moment =
-  the source broker `redirect` line, no downtime/size columns). Only the first move is used.
+  the source broker `redirect` line, no downtime/size columns). Gaps and losses are taken around
+  every move of the run (node gap = the largest); downtime/size/rounds come from the first move.
 - energy: Energest TX/RX radio time (ms) between the first and the last `energest` line in the
   window (they are cumulative); stats counters the same way.
 """
@@ -298,8 +299,8 @@ def parse(run_dir: str) -> tuple[list[dict], dict]:
     migs = parse_migrations(fog_logs)
     done = [m for m in migs if m.done is not None and m.done.get("forward_end") != "error"]
     first = done[0] if done else None
-    t_mig_wall = (first.activated_wall_ms or first.start_wall_ms) if first else None
-    t_mig_sim = t.to_sim(t_mig_wall) if t_mig_wall is not None else None
+    moves_wall = [m.activated_wall_ms or m.start_wall_ms for m in done]   # every move counts
+    moves_sim = [x for x in (t.to_sim(w) for w in moves_wall) if x is not None]
     recvs = recv_times(sub_lines)
 
     nodes, total, gaps, loss_total = [], NodeStats(), [], 0
@@ -309,14 +310,15 @@ def parse(run_dir: str) -> tuple[list[dict], dict]:
         s, x = stats[node], extra.get(node, NodeExtra())
         if not s.sent:
             continue
-        gap = gap_around(recvs.get(node, []), t_mig_wall) if t_mig_wall is not None else None
+        node_gaps = [g for g in (gap_around(recvs.get(node, []), w) for w in moves_wall)
+                     if g is not None]
+        gap = max(node_gaps) if node_gaps else None
         loss = ""
-        if t_mig_sim is not None:
-            window = {q for ms, q in x.pubs if abs(ms - t_mig_sim) <= LOSS_WINDOW_MS}
+        if moves_sim:
+            window = {q for ms, q in x.pubs if any(abs(ms - tm) <= LOSS_WINDOW_MS for tm in moves_sim)}
             loss = len(window & x.failed)
             loss_total += loss
-        if gap is not None:
-            gaps.append(gap)
+        gaps += node_gaps
         avg, p50, p95, mx = _rtt(s.rtt_ms)
         nodes.append({
             "scenario": name, "run": run, "node": node, "sent": len(s.sent),
@@ -368,7 +370,7 @@ def parse(run_dir: str) -> tuple[list[dict], dict]:
         "mig_forward_ms": d.get("forward_ms", ""), "mig_duration_ms": d.get("duration_ms", ""),
         "gap_mig_max_ms": max(gaps) if gaps else "",
         "gap_mig_avg_ms": round(mean(gaps), 1) if gaps else "",
-        "loss_mig": loss_total if t_mig_sim is not None else "",
+        "loss_mig": loss_total if moves_sim else "",
         "ol_sent": sum(int(f.get("sent", 0)) for f in loadgen) if loadgen else "",
         "ol_lost": sum(int(f.get("lost", 0)) for f in loadgen) if loadgen else "",
         "ctrl_decisions": sum(1 for line in ctrl if " decide " in line),
