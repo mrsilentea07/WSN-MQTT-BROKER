@@ -34,6 +34,7 @@ def m(cpu: float, clients: int = 5, **extra) -> dict:
 def make(**kw) -> tuple[Controller, Rec]:
     rec = Rec()
     nodes = kw.pop("nodes", NODES)
+    kw.setdefault("avg_window", 1)        # 1 = decide on the last sample (the rule before #D23)
     return Controller(nodes, Params(**kw), rec), rec
 
 
@@ -57,6 +58,9 @@ def test_params_validation_and_env():
     assert (p.high, p.low, p.n_samples, p.cooldown_s, p.metric, p.mode) == \
         (80, 30, 5, 10, "busy_pct", "MIG")
     assert Params.from_env({}) == Params()            # SPEC §7 defaults
+    assert Params().avg_window == 10 and Params.from_env({"AVG_WINDOW": "4"}).avg_window == 4
+    with pytest.raises(ValueError):
+        Params(avg_window=0)
 
 
 def test_decides_after_n_consecutive_samples_to_least_loaded():
@@ -180,7 +184,7 @@ def test_request_migration_accepted_and_not_implemented():
         rec = Rec()
         srv = await serve_http({("POST", "/migrate"): migrate}, host="::1", port=0)
         port = srv.sockets[0].getsockname()[1]
-        c = Controller({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=1), rec)
+        c = Controller({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=1, avg_window=1), rec)
         d = c.step({"fog-a": m(90), "fog-b": m(1)}, 0)
         await request_migration(d, port, 1.0, rec)
         srv.close()
@@ -212,7 +216,7 @@ def test_run_loop_mig_mode_with_fake_metrics():
         async def fake_fetch(nodes, _port, _timeout):
             return {"fog-a": m(next(loads)), "fog-b": m(5)}
         rec = Rec()
-        await run({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=2, cooldown_s=60,
+        await run({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=2, avg_window=1, cooldown_s=60,
                   mode="MIG"), rec, port=port, period_s=0.01, rounds=6, fetch=fake_fetch)
         srv.close()
         await srv.wait_closed()
@@ -239,6 +243,65 @@ def test_no_gain_when_the_clients_would_overload_the_destination():
     assert rec.named("decide")[0]["predicted"] == 7.0
 
 
+def burst(t: int, peak: float = 100.0, every: int = 10, width: int = 4) -> float:
+    """Load of a broker whose sensors publish together every `every` s: `width` busy seconds."""
+    return peak if t % every < width else 0.0
+
+
+def test_window_mean_sees_burst_overload_and_its_client_load():
+    # fog-a: sensors in bursts, mean 40 > HIGH 30, all of it client work (busy = load);
+    # fog-b idle. The old rule (last sample) let a move through whenever the burst was over.
+    c, rec = make(high=30, low=15, n_samples=3, avg_window=10)
+    for t in range(40):
+        x = burst(t)
+        assert c.step({"fog-a": m(x, busy=x), "fog-b": m(0.2, clients=0),
+                       "fog-c": m(0.2, clients=0)}, t) is None
+    ng = rec.named("no_gain")
+    assert len(ng) >= 1 and ng[0]["busy"] == 40.0 and ng[0]["predicted"] == 40.2
+    assert rec.named("decide") == []
+
+
+def test_burst_overload_detected_without_consecutive_samples():
+    # 100 every other second: never 3 consecutive > HIGH, mean 50 > HIGH 40 -> overloaded.
+    # The load is not client work (busy 0), so the move helps.
+    c, rec = make(high=40, low=20, n_samples=3, avg_window=10)
+    d = None
+    for t in range(12):
+        d = d or c.step({"fog-a": m(100.0 * (t % 2)), "fog-b": m(1, clients=0),
+                         "fog-c": m(30, clients=0)}, t)
+    assert d is not None and (d.src, d.dst) == ("fog-a", "fog-b")
+    assert rec.named("decide")[0]["load_avg"] == 50.0
+
+
+def test_warmup_until_the_window_is_full_and_windows_restart_after_a_decision():
+    c, rec = make(n_samples=1, avg_window=5, cooldown_s=0)
+    s = {"fog-a": m(90), "fog-b": m(5), "fog-c": m(10)}
+    for t in range(4):
+        assert c.step(s, t) is None
+    assert rec.named("warmup")[0]["samples"] == 1
+    assert c.step(s, 4) is not None                   # 5th sample: window full
+    assert c.step(s, 5) is None                       # windows were emptied by the decision
+    assert len(c.nodes["fog-a"].loads) == 1
+
+
+def test_destination_judged_by_its_mean_not_by_one_quiet_second():
+    # fog-b has its own sensors in bursts (mean 40 >= LOW 20): not a target even when the last
+    # sample is 0; fog-c with a steady 10 is.
+    c, rec = make(high=70, low=20, n_samples=3, avg_window=10, gain_check=False)
+    d = None
+    for t in range(10):
+        d = c.step({"fog-a": m(90), "fog-b": m(burst(t, every=10, width=4)), "fog-c": m(10)}, t)
+    assert d is not None and d.dst == "fog-c" and rec.named("decide")[0]["dst_load"] == 10.0
+
+
+def test_missing_sample_empties_the_window():
+    c, rec = make(n_samples=1, avg_window=3)
+    for t in range(2):
+        c.step({"fog-a": m(90), "fog-b": m(5), "fog-c": m(5)}, t)
+    c.step({"fog-a": None, "fog-b": m(5), "fog-c": m(5)}, 2)
+    assert len(c.nodes["fog-a"].loads) == 0 and c.nodes["fog-a"].over == 0
+
+
 def test_gain_check_off_allows_ping_pong_moves():
     c, rec = make(n_samples=1, gain_check=False)
     assert c.step({"fog-a": m(80, busy=75), "fog-b": m(5), "fog-c": m(10)}, 0) is not None
@@ -262,7 +325,7 @@ def test_request_redirect():
         rec = Rec()
         srv = await serve_http({("POST", "/redirect"): redirect}, host="::1", port=0)
         port = srv.sockets[0].getsockname()[1]
-        c = Controller({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=1, mode="B1"), rec)
+        c = Controller({"fog-a": "::1", "fog-b": "::1"}, Params(n_samples=1, mode="B1", avg_window=1), rec)
         d = c.step({"fog-a": m(90), "fog-b": m(1)}, 0)
         await request_redirect(d, port, 1.0, rec)
         srv.close()

@@ -145,6 +145,7 @@ services:
       HIGH: ${HIGH:-70}
       LOW: ${LOW:-40}
       N_SAMPLES: ${N_SAMPLES:-3}
+      AVG_WINDOW: ${AVG_WINDOW:-10}        # samples for the mean load / busy (#D23)
       COOLDOWN_S: ${COOLDOWN_S:-30}
       LOG_FILE: logs/controller.log
     volumes:

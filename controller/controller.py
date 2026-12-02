@@ -3,16 +3,21 @@ where to migrate.
 
 Decision rule (one step per sampling round):
   * load = metrics[LOAD_METRIC] (default cpu_pct, #D14).
-  * A node is overloaded after N consecutive samples with load > HIGH. A missing sample
-    (agent unreachable, no metric) resets its count.
-  * Source = the overloaded node with the highest load that has ACTIVE clients
-    (nothing to move otherwise).
-  * Destination = the reachable node with the lowest load, if that load < LOW.
+  * Every node keeps its last AVG_WINDOW samples of load and busy_pct (#D23). The sensors
+    publish in bursts (every 10 s, almost together), so a 1 s sample can be 0 or 100 while the
+    real load is in between: decisions that need "how much" use the window means.
+  * A node is overloaded after N consecutive samples with load > HIGH (fast reaction to a
+    step, e.g. CPU stress) or when the mean of a full window is > HIGH (load in bursts;
+    only for AVG_WINDOW >= N, so AVG_WINDOW=1 gives the rule before #D23).
+    A missing sample (agent unreachable, no metric) resets its count and its window.
+  * Source = the overloaded node with the highest mean load that has ACTIVE clients
+    (nothing to move otherwise). Its window must be full (else: warmup, wait).
+  * Destination = the reachable node with a full window and the lowest mean load, if < LOW.
   * Gain check (GAIN_CHECK=1, #D23): the clients bring their own work (busy_pct of the source)
-    with them, so the destination would end at about dst_load + src busy_pct. If that is not
-    below HIGH, moving only shifts the overload (ping-pong): log no_gain, do nothing.
-  * After a decision: COOLDOWN_S with no new decision (for every node), and every count
-    restarts, so the effect of the migration is measured on fresh samples (no ping-pong).
+    with them, so the destination would end at about dst mean load + src mean busy_pct. If
+    that is not below HIGH, moving only shifts the overload (ping-pong): log no_gain.
+  * After a decision: COOLDOWN_S with no new decision (for every node), and every count and
+    window restarts, so the effect of the migration is measured on fresh samples.
 
 Modes (CTRL_MODE):
   * B0: log only (`decide ... action=none`); the brokers are left alone.
@@ -23,11 +28,11 @@ GwId of a node = its position in NODES (fog-a=1, fog-b=2, fog-c=3, SPEC §2).
 
 Log (SPEC §8, component `controller`, node `ctrl`, stdout + LOG_FILE):
   sample node= load= ... | decide src= dst= ... | cooldown src= remaining_s= | no_target src=
-  | no_clients src= | no_gain src= dst= predicted= | migrate_req / redirect_req src= dst=
+  | no_clients src= | warmup src= samples= | no_gain src= dst= predicted= | migrate_req / redirect_req src= dst=
   mig_id= status= accepted=
 
 Environment: NODES ("fog-a=fd01::10,fog-b=fd01::11"), CTRL_MODE, LOAD_METRIC, HIGH, LOW,
-N_SAMPLES, COOLDOWN_S, GAIN_CHECK, PERIOD_S, AGENT_PORT, HTTP_TIMEOUT_S, LOG_FILE.
+N_SAMPLES, AVG_WINDOW, COOLDOWN_S, GAIN_CHECK, PERIOD_S, AGENT_PORT, HTTP_TIMEOUT_S, LOG_FILE.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import json
 import os
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -60,12 +66,13 @@ class Params:
     metric: str = "cpu_pct"
     mode: str = "B0"
     gain_check: bool = True
+    avg_window: int = 10               # samples (= s at PERIOD_S 1); >= one publish interval
 
     def __post_init__(self) -> None:
         if not 0 <= self.low < self.high:
             raise ValueError("need 0 <= LOW < HIGH")
-        if self.n_samples < 1 or self.cooldown_s < 0:
-            raise ValueError("need N_SAMPLES >= 1 and COOLDOWN_S >= 0")
+        if self.n_samples < 1 or self.cooldown_s < 0 or self.avg_window < 1:
+            raise ValueError("need N_SAMPLES >= 1, AVG_WINDOW >= 1 and COOLDOWN_S >= 0")
         if self.mode not in MODES:
             raise ValueError(f"CTRL_MODE must be one of {MODES}")
 
@@ -76,7 +83,8 @@ class Params:
                    cooldown_s=float(env.get("COOLDOWN_S", 30)),
                    metric=env.get("LOAD_METRIC", "cpu_pct"),
                    mode=env.get("CTRL_MODE", "B0").upper(),
-                   gain_check=env.get("GAIN_CHECK", "1") != "0")
+                   gain_check=env.get("GAIN_CHECK", "1") != "0",
+                   avg_window=int(env.get("AVG_WINDOW", 10)))
 
 
 @dataclass
@@ -89,6 +97,24 @@ class NodeView:
     clients: int = 0
     over: int = 0                      # consecutive samples > HIGH
     note: str = ""                     # last no_target/no_clients/cooldown logged (no repeats)
+    loads: deque[float] = field(default_factory=deque)   # last AVG_WINDOW loads
+    busys: deque[float] = field(default_factory=deque)   # last AVG_WINDOW busy_pct
+
+    @property
+    def load_avg(self) -> float:
+        return sum(self.loads) / len(self.loads) if self.loads else 0.0
+
+    @property
+    def busy_avg(self) -> float:
+        return sum(self.busys) / len(self.busys) if self.busys else 0.0
+
+    def full(self, window: int) -> bool:
+        return len(self.loads) >= window
+
+    def forget(self) -> None:
+        self.over = 0
+        self.loads.clear()
+        self.busys.clear()
 
 
 @dataclass
@@ -123,7 +149,9 @@ class Controller:
     def __init__(self, nodes: dict[str, str], params: Params, emit: Emit):
         self.p = params
         self.emit = emit
-        self.nodes = {name: NodeView(name, addr, gw_id=i + 1)
+        w = params.avg_window
+        self.nodes = {name: NodeView(name, addr, gw_id=i + 1,
+                                     loads=deque(maxlen=w), busys=deque(maxlen=w))
                       for i, (name, addr) in enumerate(nodes.items())}
         self.cooldown_until = 0.0
 
@@ -131,13 +159,14 @@ class Controller:
         for v in self.nodes.values():
             self._ingest(v, samples.get(v.name))
 
-        overloaded = [v for v in self.nodes.values() if v.over >= self.p.n_samples]
+        w = self.p.avg_window
+        overloaded = [v for v in self.nodes.values() if self._overloaded(v)]
         for v in self.nodes.values():
-            if v.over < self.p.n_samples:
+            if v not in overloaded:
                 v.note = ""                        # episode over: log again next time
         if not overloaded:
             return None
-        src = max(overloaded, key=lambda v: (v.load, v.name))
+        src = max(overloaded, key=lambda v: (v.load_avg, v.name))
 
         if now_s < self.cooldown_until:
             self._note(src, "cooldown", remaining_s=round(self.cooldown_until - now_s, 1))
@@ -145,27 +174,43 @@ class Controller:
         if src.clients == 0:
             self._note(src, "no_clients", load=src.load)
             return None
-        targets = [v for v in self.nodes.values()
-                   if v is not src and v.load is not None and v.load < self.p.low]
-        if not targets:
-            self._note(src, "no_target", load=src.load, low=self.p.low)
+        if not src.full(w):
+            self._note(src, "warmup", samples=len(src.loads), window=w)
             return None
-        dst = min(targets, key=lambda v: (v.load, v.name))
-        predicted = round(dst.load + src.busy, 1)
+        targets = [v for v in self.nodes.values()
+                   if v is not src and v.load is not None and v.full(w) and v.load_avg < self.p.low]
+        if not targets:
+            self._note(src, "no_target", load=round(src.load_avg, 1), low=self.p.low)
+            return None
+        dst = min(targets, key=lambda v: (v.load_avg, v.name))
+        # load = last sample (what N consecutive > HIGH looks at); the rest are window means
+        load_avg, dst_load = round(src.load_avg, 1), round(dst.load_avg, 1)
+        busy = round(src.busy_avg, 1)
+        predicted = round(dst.load_avg + src.busy_avg, 1)
         if self.p.gain_check and predicted >= self.p.high:
-            self._note(src, "no_gain", dst=dst.name, load=src.load, dst_load=dst.load,
-                       busy=src.busy, predicted=predicted, high=self.p.high)
+            self._note(src, "no_gain", dst=dst.name, load=src.load, load_avg=load_avg,
+                       dst_load=dst_load, busy=busy, predicted=predicted, high=self.p.high)
             return None
 
-        d = Decision(src.name, dst.name, src.addr, dst.addr, src.load, dst.load, dst.gw_id)
-        self.emit("decide", src=d.src, dst=d.dst, load=d.load, dst_load=d.dst_load,
-                  busy=src.busy, predicted=predicted, metric=self.p.metric, clients=d.clients,
-                  mig_id=d.mig_id, mode=self.p.mode, action=ACTIONS[self.p.mode])
+        d = Decision(src.name, dst.name, src.addr, dst.addr, src.load, dst_load, dst.gw_id)
+        self.emit("decide", src=d.src, dst=d.dst, load=d.load, load_avg=load_avg,
+                  dst_load=d.dst_load, busy=busy, predicted=predicted, metric=self.p.metric,
+                  clients=d.clients, mig_id=d.mig_id, mode=self.p.mode,
+                  action=ACTIONS[self.p.mode])
         self.cooldown_until = now_s + self.p.cooldown_s
         for v in self.nodes.values():
-            v.over = 0
+            v.forget()
             v.note = ""
         return d
+
+    def _overloaded(self, v: NodeView) -> bool:
+        """N consecutive samples > HIGH, or the mean of a full window > HIGH (bursts). The mean
+        counts only for a window of at least N samples, so AVG_WINDOW=1 is the rule before #D23."""
+        if v.load is None:
+            return False
+        w = self.p.avg_window
+        return v.over >= self.p.n_samples or \
+            (w >= self.p.n_samples and v.full(w) and v.load_avg > self.p.high)
 
     def _ingest(self, v: NodeView, m: dict | None) -> None:
         load = None
@@ -175,7 +220,8 @@ class Controller:
             except (KeyError, TypeError, ValueError):
                 load = None
         if load is None:
-            v.load, v.busy, v.clients, v.over = None, 0.0, 0, 0
+            v.load, v.busy, v.clients = None, 0.0, 0
+            v.forget()
             self.emit("sample", node=v.name, reachable=0 if m is None else 1,
                       error="unreachable" if m is None else "no_metric")
             return
@@ -186,8 +232,11 @@ class Controller:
             v.busy = 0.0
         v.clients = int(m.get("clients", 0) or 0)
         v.over = v.over + 1 if load > self.p.high else 0
+        v.loads.append(load)
+        v.busys.append(v.busy)
         extra = {k: m[k] for k in SAMPLE_FIELDS if k in m and k != self.p.metric}
-        self.emit("sample", node=v.name, load=load, metric=self.p.metric, over=v.over, **extra)
+        self.emit("sample", node=v.name, load=load, metric=self.p.metric, over=v.over,
+                  load_avg=round(v.load_avg, 1), busy_avg=round(v.busy_avg, 1), **extra)
 
     def _note(self, v: NodeView, event: str, **fields: object) -> None:
         if v.note != event:                       # once per overload episode and reason
@@ -301,7 +350,7 @@ async def main() -> None:
     period = float(env.get("PERIOD_S", 1.0))
     emit("start", mode=params.mode, metric=params.metric, high=params.high, low=params.low,
          n=params.n_samples, cooldown_s=params.cooldown_s, gain_check=int(params.gain_check),
-         period_s=period,
+         avg_window=params.avg_window, period_s=period,
          nodes=",".join(f"{k}={v}" for k, v in nodes.items()))
     await run(nodes, params, emit, port=port, period_s=period,
               timeout_s=float(env.get("HTTP_TIMEOUT_S", 0.8)))

@@ -50,8 +50,9 @@ CSC=/home/user/wsn-mqtt/wsn/sim/gen/n25-s1.csc docker compose -f docker/compose.
 # προαιρετική διάρκεια (μετά η Cooja τελειώνει μόνη της και το container βγαίνει με 0)
 python3 -m wsn.tools.gen_topology -n 25 --seed 2 --duration 600     # -> wsn/sim/gen/n25-s2.csc
 
-# Controller: B0 (default) μόνο καταγράφει, MIG στέλνει POST /migrate στην πηγή (#D14)
-CTRL_MODE=MIG HIGH=70 LOW=40 N_SAMPLES=3 COOLDOWN_S=30 docker compose -f docker/compose.yaml up -d
+# Controller: B0 (default) μόνο καταγράφει, B1 στέλνει POST /redirect, MIG POST /migrate στην πηγή
+# (#D14, #D22); AVG_WINDOW = δείγματα για τον μέσο φόρτο / busy (#D23)
+CTRL_MODE=MIG HIGH=70 LOW=40 N_SAMPLES=3 AVG_WINDOW=10 COOLDOWN_S=30 docker compose -f docker/compose.yaml up -d
 
 # Πείραμα από αρχείο σεναρίου: up → αναμονή ACTIVE → φόρτος → logs στο experiments/results/ → down (#D18)
 experiments/run.sh experiments/scenarios/smoke-n10.env
@@ -62,6 +63,14 @@ experiments/run.sh experiments/scenarios/mig-n10.env
 # Αποτελέσματα σε CSV: ανά run (nodes.csv, run.csv) και όλα μαζί (experiments/results/all_runs.csv, #D20)
 python3 -m analysis.parse_run experiments/results/mig-n10/<ώρα>
 python3 -m analysis.collect
+
+# Γραφήματα ενός run (στον host, matplotlib από το requirements-analysis.txt): timeline.png, energy.png
+python3 -m analysis.plots experiments/results/mig-n10/<ώρα>
+
+# Χρόνος migration ως προς το μέγεθος της κατάστασης: K ψευδο-clients × T topics ανά σημείο,
+# ένα migration ανά σημείο, πίνακας state_sweep.csv (loadgen/stateload.py)
+experiments/run.sh experiments/scenarios/state-sweep-n10.env
+python3 -m analysis.state_sweep experiments/results/state-sweep-n10/<ώρα>
 
 # Live migration με το χέρι σε stack που τρέχει (#D17, #D19)
 docker exec subscriber python -c "import urllib.request as u; print(u.urlopen(u.Request('http://[fd01::10]:8000/migrate', b'{\"dst\": \"fd01::11\", \"clients\": \"all\"}', method='POST')).read())"
