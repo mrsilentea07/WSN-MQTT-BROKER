@@ -326,6 +326,7 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | `/metrics` | GET | `{"cpu_pct", "mem_mb", "clients", "queue_len", "rx_rate", "proc_latency_ms_p50", "proc_latency_ms_p95", "state"}` + `busy_pct`, `processed`, `dropped`, `clients_total`, `queue_max`, `proc_cost_ms`, `cpu_limit_cores`, `node`, `ts_ms`, `version` |
 | `/config` | GET / POST | `{"proc_cost_ms": x}`: τεχνητό κόστος ανά datagram (0–1000 ms, #D13) |
 | `/migrate` | POST | βλ. §5.2 · επιστρέφει `{"accepted": bool, "reason", "mig_id"}`· `reason` = `ok` \| `busy` \| `no_clients` \| `unknown_clients` (400 για λάθος σώμα) |
+| `/redirect` | POST | B1 (#D22): `{"dst", "dst_gw_id", "clients": [...] \| "all"}` → unicast GWINFO προς `dst` σε κάθε client, **χωρίς** μεταφορά κατάστασης· οι sessions σβήνονται από την πηγή. Επιστρέφει `{"accepted", "reason", "clients"}` με τα ίδια `reason` όπως το `/migrate` (`busy` = τρέχει migration) |
 | `/health` | GET | `200 {"ok": true}` |
 
 Ορισμοί (#D13):
@@ -353,11 +354,17 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
   δείγμα που λείπει (agent δεν απαντά) μηδενίζει τη μέτρηση.
 - Πηγή: ο υπερφορτωμένος node με τον μεγαλύτερο φόρτο που έχει ACTIVE clients.
 - Προορισμός: ο node (που απάντησε σε αυτόν τον γύρο) με τον μικρότερο φόρτο, μόνο αν < **LOW = 40**.
+- Έλεγχος κέρδους (#D23, `GAIN_CHECK=1`): οι clients φέρνουν μαζί τους τη δουλειά τους, δηλαδή το
+  `busy_pct` της πηγής. Αν `dst_load + busy_pct(πηγής) ≥ HIGH`, η μετακίνηση απλώς μεταφέρει την
+  υπερφόρτωση (ping-pong): log `no_gain`, καμία ενέργεια.
 - Μετά από απόφαση: **cooldown 30 s** για όλους τους nodes και μηδενισμός όλων των μετρήσεων,
   ώστε να μη γίνεται ping-pong.
 - Migration όλων των clients της πηγής (`"clients": "all"`)· μερικό migration [TBD μετά το M4].
-- Modes (`CTRL_MODE`): `B0`/`B1` = μόνο καταγραφή (`decide ... action=none`), `MIG` = `POST /migrate`
-  στον agent της πηγής (§5.2).
+- Modes (`CTRL_MODE`): `B0` = μόνο καταγραφή (`decide ... action=none`), `B1` = `POST /redirect` στον
+  agent της πηγής (#D22, οι αισθητήρες με `FULL_RECONNECT=1` κάνουν CONNECT + REGISTER στον νέο broker),
+  `MIG` = `POST /migrate` στον agent της πηγής (§5.2).
+- Nodes: `NODES` = `fog-a=fd01::10,fog-b=fd01::11[,fog-c=fd01::12]`· το GwId κάθε node = η θέση του στη
+  λίστα (όπως §2). Ο fog-c σηκώνεται μόνο με `COMPOSE_PROFILES=fog-c`.
 
 ---
 
@@ -380,13 +387,13 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | component | events |
 |---|---|
 | sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover from= to= reason=`, `pingreq`, `pingresp rtt_ms=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
-| broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd`· migration: `freeze clients=`, `unfreeze held=`, `release clients=`, `state_adopt version= clients=` |
+| broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd`· B1: `redirect gw_addr= gw_id= clients=`, `redirect_again client= gw_addr=`· migration: `freeze clients=`, `unfreeze held=`, `release clients=`, `state_adopt version= clients=` |
 | agent | `mig_start mig_id= dst= clients=`, `mig_phase mig_id= phase=` (πηγή: `preparing`, `precopy`, `snapshot version= clients= size_bytes=`, `delta round= ops= version= size_bytes=`, `precopy_done rounds= last_ops= version= size_bytes= sent_bytes= duration_ms=`, `frozen`, `activated final_ops= downtime_ms= held=`, `forwarding`· προορισμός: `shadow clients= src_gw= est_size_bytes=`, `frozen`, `active clients=`, `release clients=`, `closed reason=`), `mig_done mig_id= downtime_ms= size_bytes= clients= rounds= final_ops= forwarded= forward_ms= forward_end=quiet\|tfwd\|error duration_ms=`, `mig_abort mig_id= reason= phase=` |
-| controller | `sample node= load=` (+ τα πεδία του `/metrics`), `decide src= dst= load= dst_load= mig_id= action=`, `cooldown src=`, `no_target src=`, `no_clients src=`, `migrate_req src= dst= mig_id= status= accepted=` |
+| controller | `sample node= load=` (+ τα πεδία του `/metrics`), `decide src= dst= load= dst_load= mig_id= action=`, `cooldown src=`, `no_target src=`, `no_clients src=`, `no_gain src= dst= predicted=`, `migrate_req src= dst= mig_id= status= accepted=`, `redirect_req src= dst= status= accepted= clients=` |
 | subscriber | `recv node= seq= via=` |
 | loadgen | `ol_start clients= rate= qos= duration_s=`, `ol_connect ok= failed=`, `ol_tick sent= acked= lost= pending= rtt_p50_ms= rtt_p95_ms=` (ανά δευτερόλεπτο, τιμές της περιόδου), `ol_done sent= acked= lost= rtt_p50_ms= rtt_p95_ms=` (node `ol`)· `stress_start load= duration_s=`, `stress_stop` (node `stress`)· ο ψεύτικος αισθητήρας γράφει τα ίδια events με τον `sensor` |
 | runner | node `run`: `run_start name= sensors= load=`, `sync sim_ms= wall_ms=`, `load_start load=`, `run_end ok=`· όλα με `sim_us=` (`experiments/run.sh`, #D18) |
-| runner (migration) | node `mig`: `p0_baseline duration_s=`, `migrate src= dst=`, `end` με `sim_us=` (`experiments/mig_once.sh`, #D19) |
+| runner (migration) | node `mig`: `p0_baseline duration_s=`, `migrate src= dst=`, `end` με `sim_us=` (`experiments/mig_once.sh`, #D19)· ειδικές περιπτώσεις (`experiments/mig_special.sh`): `kill_dst after_s=`, `blackhole duration_s=`, `route_back` |
 | runner (M3) | `p0_baseline`, `p1_load`, `p2_overload`, `p3_recovery`, `end` με `sim_us=` (χρόνος Cooja τη στιγμή της φάσης, για χωρισμό των logs ανά φάση· `experiments/m3_b0.sh`, #D15) |
 
 Τα `energest` και `stats` γράφονται κάθε `STATS_INTERVAL` (60 s) με **αθροιστικές τιμές από την εκκίνηση**: χρόνοι σε ms, `msg_*`/`bytes_*` = datagrams MQTT-SN του client, `ip_*` = πακέτα IPv6 (`uip_stat`, `ip_fwd` = προωθημένα για άλλους κόμβους). Στα Cooja motes το CPU είναι πάντα ενεργό (`lpm=0`) και ο ασύρματος (CSMA) ακούει συνεχώς, οπότε για την ενέργεια συγκρίνουμε `tx` και τους μετρητές.
@@ -411,7 +418,8 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 Υπολογισμός από τα logs (#D20, `analysis/parse_run.py`): μετρά μόνο ό,τι έστειλαν οι αισθητήρες μετά
 το `run_start` του runner (μαζί με τις απαντήσεις τους, ακόμα κι αν έρθουν μετά το `run_end`). Για το
 κενό στον subscriber: ανά αισθητήρα ο χρόνος από την τελευταία παραλαβή πριν από το `activated` της
-πηγής μέχρι την πρώτη μετά· χωρίς επίδραση του migration ισούται με το publish interval (10 s).
+πηγής μέχρι την πρώτη μετά· χωρίς επίδραση του migration ισούται με το publish interval (10 s). Στο B1 η
+στιγμή της μετακίνησης είναι η γραμμή `redirect` της πηγής (στήλη `move_kind` = `mig` | `redirect`).
 
 ## 10. Πειράματα
 

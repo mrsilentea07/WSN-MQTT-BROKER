@@ -8,13 +8,15 @@
 #                 should POST /migrate fog-a -> fog-b by itself. fog-a stays busy after the
 #                 migration (it has no clients any more -> controller logs no_clients, no ping-pong)
 #   P2 recovery   stress over
+#   STRESS_B      optional: constant CPU stress in fog-b for the whole run (e.g. 0.3: below LOW, but
+#                 not the least loaded node), used with a third fog node to see the controller pick fog-c
 # CPU stress and not open-loop load on purpose: the open-loop clients do not follow GWINFO, so a
 # migration of "all" would move them too and they would keep sending to fog-a (Mon 30 topic).
 # Phase marks go to logs/runner.log (SPEC §8, node `m4`) with the Cooja time (sim_us).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-P0=${P0:-60}; P1=${P1:-180}; P2=${P2:-60}; STRESS=${STRESS:-0.85}
+P0=${P0:-60}; P1=${P1:-180}; P2=${P2:-60}; STRESS=${STRESS:-0.85}; STRESS_B=${STRESS_B:-}
 LOG=logs/runner.log
 
 mark() {   # mark <event> [key=value ...]
@@ -23,7 +25,10 @@ mark() {   # mark <event> [key=value ...]
   echo "$(date +%s%3N) runner m4 $1 - sim_us=$sim_us ${*:2}" | tee -a "$LOG"
 }
 
-mark p0_baseline duration_s="$P0"
+if [ -n "$STRESS_B" ]; then
+  docker exec -d fog-b sh -c "python -m loadgen.stress --load $STRESS_B --duration $((P0 + P1 + P2)) > /tmp/stress.log 2>&1"
+fi
+mark p0_baseline duration_s="$P0" stress_b="${STRESS_B:-0}"
 sleep "$P0"
 
 mark p1_stress stress="$STRESS" duration_s="$P1"
