@@ -119,26 +119,34 @@ class FakeSensor:
         raise SensorError(f"no reply after {self.cfg.attempts} attempts")
 
     # -- MQTT-SN steps -----------------------------------------------------
-    async def connect(self) -> None:
-        log_event("loadgen", self.node, "connect", keepalive=self.cfg.keepalive)
+    async def connect(self, quiet: bool = False) -> None:
+        if not quiet:
+            log_event("loadgen", self.node, "connect", keepalive=self.cfg.keepalive)
         reply = await self._request(
             [Connect(self.node, self.cfg.keepalive)], lambda m: isinstance(m, Connack))
-        log_event("loadgen", self.node, "connack", rc=int(reply.return_code))
+        if not quiet:
+            log_event("loadgen", self.node, "connack", rc=int(reply.return_code))
         if reply.return_code != ReturnCode.ACCEPTED:
             raise SensorError(f"CONNECT rejected: {reply.return_code.name}")
 
-    async def register(self) -> int:
-        topic = f"wsn/{self.cfg.node_id}/data"
+    async def register(self, topic: str | None = None, quiet: bool = False) -> int:
+        """REGISTER `topic` (default wsn/<id>/data, which becomes the PUBLISH topic).
+        quiet=True: no register/regack lines (many topics per client, loadgen/stateload)."""
+        default = topic is None
+        topic = f"wsn/{self.cfg.node_id}/data" if default else topic
         msg_id = self._next_msg_id()
-        log_event("loadgen", self.node, "register", topic=topic, msg_id=msg_id)
+        if not quiet:
+            log_event("loadgen", self.node, "register", topic=topic, msg_id=msg_id)
         reply = await self._request(
             [Register(0, msg_id, topic)],
             lambda m: isinstance(m, Regack) and m.msg_id == msg_id)
-        log_event("loadgen", self.node, "regack", topic_id=reply.topic_id,
-                  rc=int(reply.return_code))
+        if not quiet:
+            log_event("loadgen", self.node, "regack", topic_id=reply.topic_id,
+                      rc=int(reply.return_code))
         if reply.return_code != ReturnCode.ACCEPTED:
             raise SensorError(f"REGISTER rejected: {reply.return_code.name}")
-        self.topic_id = reply.topic_id
+        if default:
+            self.topic_id = reply.topic_id
         return reply.topic_id
 
     async def publish(self, seq: int, value: int) -> float | None:

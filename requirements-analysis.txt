@@ -1,0 +1,2 @@
+# Host-only dependencies of analysis/plots.py (not needed by the containers or the tests).
+matplotlib==3.6.3
