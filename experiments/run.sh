@@ -12,6 +12,7 @@
 #                   the load phases on the running stack (e.g. m3_b0); its settings come from the same file
 #   DURATION_S      run length for LOAD=idle (default 300)
 #   READY_TIMEOUT_S how long to wait for all sensors to be ACTIVE (default 600)
+#   RESULTS         results root (default experiments/results); the main table uses experiments/results/main
 #   + any compose variable: COMPOSE_PROFILES=fog-c (3rd fog node, with NODES), CTRL_MODE, FULL_RECONNECT, PUBLISH_QOS, PROC_COST_MS, TUN_PACE_MS, ...
 #
 # Results: experiments/results/<NAME>/<YYYYmmdd-HHMMSS>/ (gitignored):
@@ -35,7 +36,7 @@ fi
 
 COMPOSE=(docker compose -f docker/compose.yaml)
 STAMP=$(date +%Y%m%d-%H%M%S)
-OUT=experiments/results/$NAME/$STAMP
+OUT=${RESULTS:-experiments/results}/$NAME/$STAMP
 LOG=logs/runner.log
 START_MS=$(date +%s%3N)
 READY=0; OK=0

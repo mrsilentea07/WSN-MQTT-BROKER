@@ -86,6 +86,7 @@ static uint8_t redirect_type;
 /* failover (SPEC §3.5): index of `broker` in known_brokers, brokers silent in a row */
 static uint8_t broker_idx;
 static uint8_t silent_streak;
+static uint8_t reconnect_wait;       /* B1: random wait before the CONNECT after a GWINFO (#D25) */
 static uint8_t publish_now;          /* first PUBLISH right after (re)entering ACTIVE */
 #if PUBLISH_QOS == 0
 static uint8_t ping_now;             /* QoS 0, ACTIVE: next exchange is a PINGREQ */
@@ -380,11 +381,21 @@ PROCESS_THREAD(sensor_process, ev, data)
           take_redirect();                     /* MIG: keep the publish schedule */
           if(MQTTSN_FULL_RECONNECT) {
             set_state(ST_CONNECTING);
+            reconnect_wait = 1;
           }
         }
       }
       if(state != ST_ACTIVE) {
         continue;
+      }
+    }
+
+    if(reconnect_wait) {                       /* B1: spread the reconnects (#D25) */
+      reconnect_wait = 0;
+      etimer_set(&timer, random_rand() % RECONNECT_JITTER);
+      PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&timer) || redirect_pending);
+      if(redirect_pending) {
+        take_redirect();
       }
     }
 
@@ -445,7 +456,8 @@ PROCESS_THREAD(sensor_process, ev, data)
                b1_redirect ? "redirect" : got_reply ? "rejected" : "no_reply");
     }
     if(b1_redirect) {
-      set_state(ST_CONNECTING);                /* no backoff: the new broker is waiting */
+      set_state(ST_CONNECTING);                /* no backoff, only the jitter (#D25) */
+      reconnect_wait = 1;
       continue;
     }
     if(!got_reply) {                           /* silent broker: try the next one (failover) */

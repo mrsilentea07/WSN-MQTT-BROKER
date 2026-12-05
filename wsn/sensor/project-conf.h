@@ -13,6 +13,9 @@
 #ifndef MQTTSN_FULL_RECONNECT
 #define MQTTSN_FULL_RECONNECT 0
 #endif
+/* B1 only (#D25): random wait 0..RECONNECT_JITTER before the CONNECT that follows a GWINFO, so that
+ * all redirected sensors do not reconnect at the same moment (reconnect storm in the mesh). */
+#define RECONNECT_JITTER     (5 * CLOCK_SECOND)
 #define BROKER_PORT          1884
 #define CLIENT_PORT          1884          /* SPEC §3.1: fixed client port */
 
