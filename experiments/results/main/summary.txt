@@ -1,0 +1,32 @@
+2026-12-05 16:42:16 start reps=3 sizes="10 25 50" systems="b0 b1 ctrl" commit=aa198dc
+2026-12-05 16:48:04 rep=1 system=b0 n=10 OK 348s
+2026-12-05 16:53:47 rep=1 system=b1 n=10 OK 343s
+2026-12-05 16:59:30 rep=1 system=ctrl n=10 OK 343s
+2026-12-05 17:05:29 rep=1 system=b0 n=25 OK 359s
+2026-12-05 17:11:17 rep=1 system=b1 n=25 OK 348s
+2026-12-05 17:17:05 rep=1 system=ctrl n=25 OK 348s
+2026-12-05 17:23:18 rep=1 system=b0 n=50 OK 373s
+2026-12-05 17:29:27 rep=1 system=b1 n=50 OK (run finished after the loop was stopped by hand; paused here)
+2026-12-07 18:58:56 start reps=1 sizes="50" systems="ctrl" commit=aa198dc
+2026-12-07 19:05:09 rep=1 system=ctrl n=50 OK 373s
+2026-12-07 19:05:09 done
+2026-12-07 19:05:10 start reps=2 sizes="10 25 50" systems="b0 b1 ctrl" commit=aa198dc
+2026-12-07 19:10:53 rep=1 system=b0 n=10 OK 343s
+2026-12-07 19:16:36 rep=1 system=b1 n=10 OK 343s
+2026-12-07 19:22:19 rep=1 system=ctrl n=10 OK 343s
+2026-12-07 19:28:13 rep=1 system=b0 n=25 OK 354s
+2026-12-07 19:34:15 rep=1 system=b1 n=25 OK 362s
+2026-12-07 19:40:08 rep=1 system=ctrl n=25 OK 353s
+2026-12-07 19:46:16 rep=1 system=b0 n=50 OK 368s
+2026-12-07 19:52:29 rep=1 system=b1 n=50 OK 373s
+2026-12-07 19:58:32 rep=1 system=ctrl n=50 OK 363s
+2026-12-07 20:04:16 rep=2 system=b0 n=10 OK 344s
+2026-12-07 20:09:59 rep=2 system=b1 n=10 OK 343s
+2026-12-07 20:15:42 rep=2 system=ctrl n=10 OK 343s
+2026-12-07 20:21:30 rep=2 system=b0 n=25 OK 348s
+2026-12-07 20:27:28 rep=2 system=b1 n=25 OK 358s
+2026-12-07 20:33:16 rep=2 system=ctrl n=25 OK 348s
+2026-12-07 20:39:34 rep=2 system=b0 n=50 OK 378s
+2026-12-07 20:45:53 rep=2 system=b1 n=50 OK 379s
+2026-12-07 20:52:01 rep=2 system=ctrl n=50 OK 368s
+2026-12-07 20:52:01 done
