@@ -57,6 +57,7 @@ services:
       TUN_PACE_MS: ${TUN_PACE_MS:-20}   # 1 packet per slot into the WSN (BR SLIP race, #D12); 0 = off
       FULL_RECONNECT: ${FULL_RECONNECT:-0}   # sensors: 0 = MIG (keep session on GWINFO), 1 = B1
       PUBLISH_QOS: ${PUBLISH_QOS:-1}         # sensors: PUBLISH QoS 0 or 1 (SPEC §3.6)
+      PUBLISH_INTERVAL_S: ${PUBLISH_INTERVAL_S:-10}   # sensors: seconds between PUBLISHes (Sweep 1)
       DISPLAY: ${DISPLAY:-:0}
       LOCAL_UID: ${LOCAL_UID:-1000}
       LOCAL_GID: ${LOCAL_GID:-1000}

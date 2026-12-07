@@ -25,7 +25,12 @@
 #define REPLY_ATTEMPTS       3                              /* SPEC §3.4 [TBD: 3] */
 #define RETRY_BACKOFF        (10 * CLOCK_SECOND)            /* after a failed exchange */
 
-#define PUBLISH_INTERVAL     (10 * CLOCK_SECOND)            /* SPEC §3.6 [TBD: 10 s] */
+/* SPEC §3.6: seconds between PUBLISHes (default 10). Set with `make PUBLISH_INTERVAL_S=30` or compose
+ * PUBLISH_INTERVAL_S (see Makefile); Sweep 1 uses 30/10/2. */
+#ifndef PUBLISH_INTERVAL_S
+#define PUBLISH_INTERVAL_S   10
+#endif
+#define PUBLISH_INTERVAL     (PUBLISH_INTERVAL_S * CLOCK_SECOND)
 /* SPEC §3.6: 0 or 1. Set with `make PUBLISH_QOS=0` or compose PUBLISH_QOS (see Makefile). */
 #ifndef PUBLISH_QOS
 #define PUBLISH_QOS          1

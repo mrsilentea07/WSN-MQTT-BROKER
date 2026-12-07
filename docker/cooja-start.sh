@@ -17,13 +17,14 @@ COOJA_GUI="${COOJA_GUI:-0}"   # 1 = GUI (development), 0 = headless, auto-starts
 if [ -n "${MOTE_LOG:-}" ]; then mkdir -p "$(dirname "$MOTE_LOG")"; fi
 
 # Sensor firmware build options (wsn/sensor/Makefile): FULL_RECONNECT=0 MIG / 1 B1,
-# PUBLISH_QOS=0/1. Cooja's make does not inherit them, so they go through stamp files
+# PUBLISH_QOS=0/1, PUBLISH_INTERVAL_S. Cooja's make does not inherit them, so they go through stamp files
 # build/.<name>; object files do not depend on them, so clean the build when one changes.
 SENSOR_DIR="${SENSOR_DIR:-/home/user/wsn-mqtt/wsn/sensor}"
 FULL_RECONNECT="${FULL_RECONNECT:-0}"
 PUBLISH_QOS="${PUBLISH_QOS:-1}"
+PUBLISH_INTERVAL_S="${PUBLISH_INTERVAL_S:-10}"
 changed=""
-for opt in "full_reconnect:$FULL_RECONNECT" "publish_qos:$PUBLISH_QOS"; do
+for opt in "full_reconnect:$FULL_RECONNECT" "publish_qos:$PUBLISH_QOS" "publish_interval_s:$PUBLISH_INTERVAL_S"; do
   name="${opt%%:*}"; value="${opt#*:}"
   if [ "$(cat "$SENSOR_DIR/build/.$name" 2>/dev/null || true)" != "$value" ]; then
     changed="$changed $name=$value"
@@ -35,6 +36,7 @@ if [ -n "$changed" ]; then
   mkdir -p "$SENSOR_DIR/build"
   echo "$FULL_RECONNECT" > "$SENSOR_DIR/build/.full_reconnect"
   echo "$PUBLISH_QOS" > "$SENSOR_DIR/build/.publish_qos"
+  echo "$PUBLISH_INTERVAL_S" > "$SENSOR_DIR/build/.publish_interval_s"
 fi
 
 # (1)+(2)
