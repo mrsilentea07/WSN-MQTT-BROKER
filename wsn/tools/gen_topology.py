@@ -2,6 +2,7 @@
 
     python3 -m wsn.tools.gen_topology -n 25 --seed 1                  # -> wsn/sim/gen/n25-s1.csc
     python3 -m wsn.tools.gen_topology -n 50 --seed 3 --duration 900 -o /tmp/x.csc
+    python3 -m wsn.tools.gen_topology -n 10 --seed 1 --platform z1    # -> wsn/sim/gen/z1-n10-s1.csc
     CSC=/home/user/wsn-mqtt/wsn/sim/gen/n25-s1.csc docker compose -f docker/compose.yaml up -d
 
 Layout (random but reproducible: same n, seed and options -> same file):
@@ -12,6 +13,14 @@ Layout (random but reproducible: same n, seed and options -> same file):
     `side` controls the depth: default side = 40 m x sqrt(n + 1) keeps the density similar
     for every n (with the defaults: 2 hops for 10 sensors, 3-4 for 25, 4-5 for 50).
   * Cooja's own random seed (boot times, CSMA back-off) is the same seed.
+
+Platform (--platform):
+  * cooja (default): every mote is a Cooja mote (native code, no hardware limits).
+  * z1: the sensors are emulated Zolertia Z1 motes (MSP430, 92 KB flash, 8 KB RAM, CC2420 radio,
+    run cycle by cycle by MSPSim), so code size, RAM, CPU time and radio timing are those of a
+    real node. The border router stays a Cooja mote: Contiki-NG does not build it for z1, and
+    in a real deployment the gateway is a larger device anyway. A Z1 mote N has the address
+    fd00::c30c:0:0:N (MAC c1:0c:00:00:00:00:00:N from platform/z1), not fd00::20N:N:N:N.
 
 Simulation settings:
   * --speed: 1.0 = real time (needed with tunslip6 and real brokers); 0 = as fast as possible.
@@ -125,6 +134,22 @@ _INTERFACES = """\
       <moteinterface>org.contikios.cooja.interfaces.MoteAttributes</moteinterface>
 """
 
+_Z1_INTERFACES = """\
+      <moteinterface>org.contikios.cooja.interfaces.Position</moteinterface>
+      <moteinterface>org.contikios.cooja.interfaces.RimeAddress</moteinterface>
+      <moteinterface>org.contikios.cooja.interfaces.IPAddress</moteinterface>
+      <moteinterface>org.contikios.cooja.interfaces.Mote2MoteRelations</moteinterface>
+      <moteinterface>org.contikios.cooja.interfaces.MoteAttributes</moteinterface>
+      <moteinterface>org.contikios.cooja.mspmote.interfaces.MspClock</moteinterface>
+      <moteinterface>org.contikios.cooja.mspmote.interfaces.MspMoteID</moteinterface>
+      <moteinterface>org.contikios.cooja.mspmote.interfaces.Msp802154Radio</moteinterface>
+      <moteinterface>org.contikios.cooja.mspmote.interfaces.MspDefaultSerial</moteinterface>
+      <moteinterface>org.contikios.cooja.mspmote.interfaces.MspLED</moteinterface>
+      <moteinterface>org.contikios.cooja.mspmote.interfaces.MspDebugOutput</moteinterface>
+"""
+
+PLATFORMS = ("cooja", "z1")
+
 _SCRIPT = """\
 TIMEOUT({timeout_ms}, log.testOK());
 /* Headless Cooja needs a controlling plugin. {speed_note}
@@ -141,7 +166,8 @@ while (true) {{
 }}"""
 
 
-def _mote(mote_id: int, pos: tuple[float, float]) -> str:
+def _mote(mote_id: int, pos: tuple[float, float], id_iface: str =
+          "org.contikios.cooja.contikimote.interfaces.ContikiMoteID") -> str:
     return f"""\
       <mote>
         <interface_config>
@@ -149,7 +175,7 @@ def _mote(mote_id: int, pos: tuple[float, float]) -> str:
           <pos x="{pos[0]:.1f}" y="{pos[1]:.1f}" />
         </interface_config>
         <interface_config>
-          org.contikios.cooja.contikimote.interfaces.ContikiMoteID
+          {id_iface}
           <id>{mote_id}</id>
         </interface_config>
       </mote>
@@ -157,10 +183,12 @@ def _mote(mote_id: int, pos: tuple[float, float]) -> str:
 
 
 def render(topo: Topology, *, speed: float = 1.0, duration_s: float = 0,
-           out_dir: str = DEFAULT_OUT_DIR, command: str = "") -> str:
+           out_dir: str = DEFAULT_OUT_DIR, command: str = "", platform: str = "cooja") -> str:
     """The .csc text. Firmware paths are relative to the file ([CONFIG_DIR])."""
     if speed < 0 or duration_s < 0:
         raise ValueError("speed and duration must be >= 0")
+    if platform not in PLATFORMS:
+        raise ValueError(f"platform must be one of {PLATFORMS}")
     rel = os.path.relpath(WSN_DIR, out_dir).replace(os.sep, "/")
     br_src = f"[CONFIG_DIR]/{rel}/day2-border-router/border-router/border-router.c"
     sensor_src = f"[CONFIG_DIR]/{rel}/sensor/sensor.c"
@@ -177,16 +205,36 @@ def render(topo: Topology, *, speed: float = 1.0, duration_s: float = 0,
     duration_note = f"{duration_s:g} s, then TEST OK and Cooja exits" if duration_s > 0 else "forever"
     script = escape(_SCRIPT.format(timeout_ms=timeout_ms, speed_note=speed_note,
                                    duration_note=duration_note, speed_js=speed_js))
-    sensors = "".join(_mote(i + 1, p) for i, p in enumerate(topo.positions) if i > 0)
+    if platform == "z1":
+        sensor_type = f"""\
+    <motetype>
+      org.contikios.cooja.mspmote.Z1MoteType
+      <description>sensor (Z1)</description>
+      <source>{sensor_src}</source>
+      <commands>$(MAKE) -j$(CPUS) sensor.z1 TARGET=z1</commands>
+      <firmware>[CONFIG_DIR]/{rel}/sensor/build/z1/sensor.z1</firmware>
+{_Z1_INTERFACES}"""
+        id_iface = "org.contikios.cooja.mspmote.interfaces.MspMoteID"
+    else:
+        sensor_type = f"""\
+    <motetype>
+      org.contikios.cooja.contikimote.ContikiMoteType
+      <description>sensor</description>
+      <source>{sensor_src}</source>
+      <commands>$(MAKE) -j$(CPUS) sensor.cooja TARGET=cooja</commands>
+{_INTERFACES}"""
+        id_iface = "org.contikios.cooja.contikimote.interfaces.ContikiMoteID"
+    sensors = "".join(_mote(i + 1, p, id_iface) for i, p in enumerate(topo.positions) if i > 0)
     zoom = round(400 / max(topo.side, 1), 2)
-    title = f"Generated: border router + {topo.n} sensors (seed {topo.seed})"
+    kind = " Z1" if platform == "z1" else ""
+    title = f"Generated: border router + {topo.n}{kind} sensors (seed {topo.seed})"
     notes = escape(f"{command}\nside={topo.side} m, range={topo.tx_range} m, depth={depth} hops, "
                    f"sensors per hop {hops_txt}")
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!-- Generated by wsn/tools/gen_topology.py; do not edit by hand (command in the Notes plugin).
      n={topo.n} seed={topo.seed} side={topo.side} range={topo.tx_range} min_dist={topo.min_dist} link={topo.link}
-     speed={speed} duration_s={duration_s:g}  depth={depth} hops, sensors per hop {hops_txt} -->
+     platform={platform} speed={speed} duration_s={duration_s:g}  depth={depth} hops, sensors per hop {hops_txt} -->
 <simconf version="2023090101">
   <simulation>
     <title>{escape(title)}</title>
@@ -208,12 +256,7 @@ def render(topo: Topology, *, speed: float = 1.0, duration_s: float = 0,
       <source>{br_src}</source>
       <commands>$(MAKE) -j$(CPUS) border-router.cooja TARGET=cooja</commands>
 {_INTERFACES}{_mote(1, topo.positions[0])}    </motetype>
-    <motetype>
-      org.contikios.cooja.contikimote.ContikiMoteType
-      <description>sensor</description>
-      <source>{sensor_src}</source>
-      <commands>$(MAKE) -j$(CPUS) sensor.cooja TARGET=cooja</commands>
-{_INTERFACES}{sensors}    </motetype>
+{sensor_type}{sensors}    </motetype>
   </simulation>
   <plugin>
     org.contikios.cooja.plugins.Visualizer
@@ -273,12 +316,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--side", type=float, help="square side (m), default 40*sqrt(n+1)")
     p.add_argument("--min-dist", type=float, default=15.0, help="minimum distance between motes (m)")
     p.add_argument("--link", type=float, help="max distance to the mote a sensor hangs from (default 0.8*range)")
+    p.add_argument("--platform", choices=PLATFORMS, default="cooja",
+                   help="sensor motes: cooja (native) or z1 (emulated Zolertia Z1)")
     p.add_argument("--speed", type=float, default=1.0, help="1.0 = real time, 0 = no limit")
     p.add_argument("--duration", type=float, default=0, help="simulated seconds, 0 = forever")
     p.add_argument("-o", "--out", help="output file (default wsn/sim/gen/n<N>-s<seed>.csc)")
     a = p.parse_args(argv)
 
-    out = a.out or os.path.join(DEFAULT_OUT_DIR, f"n{a.sensors}-s{a.seed}.csc")
+    prefix = "" if a.platform == "cooja" else f"{a.platform}-"
+    out = a.out or os.path.join(DEFAULT_OUT_DIR, f"{prefix}n{a.sensors}-s{a.seed}.csc")
     out_dir = os.path.dirname(os.path.abspath(out))
     try:
         topo = place(a.sensors, a.seed, tx_range=a.tx_range, side=a.side,
@@ -287,7 +333,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     cmd = "python3 -m wsn.tools.gen_topology " + " ".join(argv if argv is not None else sys.argv[1:])
-    text = render(topo, speed=a.speed, duration_s=a.duration, out_dir=out_dir, command=cmd)
+    text = render(topo, speed=a.speed, duration_s=a.duration, out_dir=out_dir, command=cmd,
+                  platform=a.platform)
     os.makedirs(out_dir, exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(text)

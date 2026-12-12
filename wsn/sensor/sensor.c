@@ -43,6 +43,7 @@
 #include "net/ipv6/uip.h"
 #include "sys/energest.h"
 #include "sys/node-id.h"
+#include "sys/stack-check.h"
 #include "random.h"
 #include "mqttsn.h"
 #include <stdio.h>
@@ -507,6 +508,12 @@ PROCESS_THREAD(stats_process, ev, data)
              (unsigned long)bytes_tx, (unsigned long)bytes_rx,
              (unsigned long)uip_stat.ip.sent, (unsigned long)uip_stat.ip.recv,
              (unsigned long)uip_stat.ip.forwarded);
+#if STACK_CHECK_ENABLED
+    /* Emulated motes (Z1): peak stack use since boot vs the free RAM left for the stack.
+     * Not on Cooja motes (stack-check is off there). */
+    LOG_INFO("%lu sensor %s stack - used=%u reserved=%u\n", now_ms(), client_id,
+             (unsigned)stack_check_get_usage(), (unsigned)stack_check_get_reserved_size());
+#endif
   }
 
   PROCESS_END();

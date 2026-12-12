@@ -451,6 +451,30 @@ CONNECT που ακολουθεί ένα GWINFO (όπως η τυχαία καθ
 **Εναλλακτικές:** πιο αργό pacing των GWINFO στο fog-a (ντετερμινιστικό, θα έπρεπε να αλλάξει και στο MIG)·
 exponential backoff αντί για failover (σβήνει την καταιγίδα αλλά δεν την αποτρέπει, ιδέα για βελτίωση).
 
+### #D26 · 2026-12-12 · Αισθητήρες σε emulated Zolertia Z1 (ο border router μένει Cooja mote)
+**Πρόβλημα:** με Cooja motes ο κώδικας τρέχει native στον host: δεν ελέγχεται αν χωράει σε πραγματικό κόμβο
+(flash, RAM, στοίβα), ο χρόνος CPU είναι μηδενικός και το ράδιο είναι ιδανικό. Για πιο αξιόπιστα αποτελέσματα οι
+αισθητήρες τρέχουν σε emulated motes (MSPSim, κύκλο προς κύκλο). Το Sky δεν χωρούσε (flash ~50,6 KB από ~49,1 KB),
+ενώ το Z1 χωράει χωρίς αλλαγές: text 49,9 KB από 92 KB, data+bss 6,7 KB από 8 KB.
+**Απόφαση:** `wsn/tools/gen_topology.py --platform z1` βγάζει την ίδια τοπολογία (ίδιο seed, ίδιες θέσεις) με
+αισθητήρες Z1 (`wsn/sim/gen/z1-nN-sS.csc`). Ο border router μένει Cooja mote: το Contiki-NG δεν τον χτίζει για z1
+(`PLATFORMS_EXCLUDE = z1`) και σε πραγματική εγκατάσταση το gateway είναι μεγαλύτερη συσκευή. Ο runner διαλέγει
+πλατφόρμα με `PLATFORM=z1` (π.χ. `PLATFORM=z1 experiments/main_table.sh`, αποτελέσματα στο
+`experiments/results/z1/<πίνακας>`), άρα τα σενάρια μένουν ίδια.
+**Συνέπειες:**
+- Ο Z1 περιμένει ACK μόνο 0,4 ms (`RTIMER_SECOND/2500`), ενώ ο Cooja BR απαντά με software ACK που αργεί: κανένα
+  DAO δεν περνούσε, κανένας αισθητήρας δεν γινόταν ACTIVE. Στο `project-conf.h`, μόνο για z1:
+  `CSMA_CONF_ACK_WAIT_TIME = RTIMER_SECOND/500` (2 ms, όπως στους Cooja motes).
+- Διεύθυνση αισθητήρα N σε Z1: `fd00::c30c:0:0:N` (MAC από το platform/z1), όχι `fd00::20N:N:N:N` (SPEC §2). Η
+  Python δεν εξαρτάται από αυτήν (οι brokers μαθαίνουν τη διεύθυνση από τα πακέτα), μόνο το
+  `docker/check-network.sh`, που τη διαλέγει από το `$CSC`.
+- Νέα γραμμή log `stack - used=.. reserved=..` κάθε 60 s (μόνο όπου το stack-check είναι ενεργό, δηλ. Z1).
+  Smoke n10 (`z1-smoke-n10`): μέγιστο 504 από 1514 bytes, PDR 100%, RTT p95 234 ms (Cooja: ~230 ms),
+  προσομοίωση στο ~98% του πραγματικού χρόνου.
+- Η Energest δίνει πλέον πραγματικό χρόνο CPU (~1%) και ράδιο του CC2420.
+**Εναλλακτικές:** Sky (δεν χωρά χωρίς να κοπούν FRAG και ND6, περιθώριο 0,3 KB)· border router σε Z1 (δεν
+υποστηρίζεται από το Contiki-NG)· όλα σε Cooja motes (ό,τι είχαμε, λιγότερο ρεαλιστικό).
+
 ---
 
 ## Ανοιχτά [TBD] από τη SPEC v1

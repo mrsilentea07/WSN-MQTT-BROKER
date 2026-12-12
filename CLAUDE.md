@@ -45,7 +45,8 @@ Project: Δίκτυα ΙΙ 2026-27, Θέμα 2. Live migration κατάστασ�
 ## C / Contiki-NG (wsn/)
 - Contiki-NG στο `~/contiki-ng` (μέσα στο container: `/home/user/contiki-ng`). Στο Makefile `CONTIKI`
   με σχετικό path ή μεταβλητή περιβάλλοντος, ποτέ απόλυτο path του host.
-- Target για ανάπτυξη: `cooja` (Cooja motes). Emulated motes (Sky/Z1) είναι εκτός scope.
+- Target: `cooja` (Cooja motes) και `z1` για τους αισθητήρες (#D26): ο κώδικας πρέπει να χτίζεται και για τα δύο
+  (`make TARGET=z1`, flash ≤ 92 KB, RAM ≤ 8 KB μαζί με στοίβα).
 - **Protothreads**: `PROCESS_THREAD`, `PROCESS_WAIT_EVENT_UNTIL`. Καμία blocking κλήση.
   Προσοχή: οι local μεταβλητές δεν επιβιώνουν από yield, οπότε χρησιμοποίησε `static`.
 - **Χωρίς `malloc`/`free`**. Μόνο στατικά buffers (ή `memb` αν χρειαστεί).

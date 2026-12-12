@@ -13,6 +13,10 @@
 #   DURATION_S      run length for LOAD=idle (default 300)
 #   READY_TIMEOUT_S how long to wait for all sensors to be ACTIVE (default 600)
 #   RESULTS         results root (default experiments/results); the main table uses experiments/results/main
+#   PLATFORM        cooja (default) or z1: with z1 the runner uses the Z1 version of the same topology,
+#                   .../gen/n25-s1.csc -> .../gen/z1-n25-s1.csc (wsn/tools/gen_topology.py --platform z1),
+#                   so every scenario runs on emulated Z1 sensors unchanged. Usually set in the environment:
+#                   PLATFORM=z1 experiments/main_table.sh
 #   + any compose variable: COMPOSE_PROFILES=fog-c (3rd fog node, with NODES), CTRL_MODE, FULL_RECONNECT, PUBLISH_QOS, PROC_COST_MS, TUN_PACE_MS, ...
 #
 # Results: experiments/results/<NAME>/<YYYYmmdd-HHMMSS>/ (gitignored):
@@ -30,6 +34,17 @@ set -a; . "$SCEN"; set +a
 NAME=${NAME:-$(basename "$SCEN" .env)}
 LOAD=${LOAD:-idle}; DURATION_S=${DURATION_S:-300}; READY_TIMEOUT_S=${READY_TIMEOUT_S:-600}
 : "${CSC:?scenario must set CSC}" "${SENSORS:?scenario must set SENSORS}"
+PLATFORM=${PLATFORM:-cooja}
+if [ "$PLATFORM" != cooja ]; then
+  case "$(basename "$CSC")" in
+    "$PLATFORM"-*) ;;
+    *) CSC="$(dirname "$CSC")/$PLATFORM-$(basename "$CSC")" ;;
+  esac
+  export CSC
+fi
+if [ ! -f "${CSC/#\/home\/user\/wsn-mqtt\//}" ]; then
+  echo "no topology ${CSC/#\/home\/user\/wsn-mqtt\//} (make it with wsn/tools/gen_topology.py)" >&2; exit 2
+fi
 if [ "$LOAD" != idle ] && [ ! -f "experiments/$LOAD.sh" ]; then
   echo "LOAD=$LOAD: no experiments/$LOAD.sh" >&2; exit 2
 fi
@@ -67,6 +82,8 @@ collect() {
   {
     echo "scenario=$SCEN"
     echo "name=$NAME"
+    echo "platform=$PLATFORM"
+    echo "csc=$CSC"
     echo "commit=$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . ':!experiments/results' || echo -dirty)"
     echo "start_ms=$START_MS"
     echo "end_ms=$(date +%s%3N)"
@@ -99,7 +116,7 @@ docker volume rm -f fog-a-state fog-b-state fog-c-state >/dev/null
 # 2. up (collect + down happen on any exit from here on, also Ctrl-C)
 trap finish EXIT
 trap 'exit 130' INT TERM
-say "compose up (CSC=$CSC)"
+say "compose up (PLATFORM=$PLATFORM CSC=$CSC)"
 "${COMPOSE[@]}" up -d --build >/dev/null 2>&1 || { say "compose up failed"; exit 1; }
 
 # 3. wait until every sensor is ACTIVE

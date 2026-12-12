@@ -83,6 +83,23 @@ def test_render_duration_and_no_speed_limit():
         render(place(3, 1), speed=-1)
 
 
+def test_render_z1_sensors_br_stays_cooja():
+    root = _parse(render(place(4, 1), out_dir=os.path.join(WSN_DIR, "sim", "gen"), platform="z1"))
+    br, sensor = root.find("simulation").findall("motetype")
+    assert br.text.strip() == "org.contikios.cooja.contikimote.ContikiMoteType"
+    assert sensor.text.strip() == "org.contikios.cooja.mspmote.Z1MoteType"
+    assert "sensor.z1 TARGET=z1" in sensor.findtext("commands")
+    assert sensor.findtext("firmware").strip() == "[CONFIG_DIR]/../../sensor/build/z1/sensor.z1"
+    ifaces = [m.text.strip() for m in sensor.findall("moteinterface")]
+    assert "org.contikios.cooja.mspmote.interfaces.MspMoteID" in ifaces
+    ids = [(c.text.strip(), int(c.findtext("id"))) for c in sensor.iter("interface_config")
+           if c.find("id") is not None]
+    assert ids == [("org.contikios.cooja.mspmote.interfaces.MspMoteID", i) for i in range(2, 6)]
+    assert [int(x.text) for x in br.iter("id")] == [1]
+    with pytest.raises(ValueError):
+        render(place(3, 1), platform="sky")
+
+
 def test_cli_writes_file(tmp_path, capsys):
     out = tmp_path / "x.csc"
     assert main(["-n", "4", "--seed", "2", "--duration", "60", "-o", str(out)]) == 0
@@ -91,3 +108,5 @@ def test_cli_writes_file(tmp_path, capsys):
     _parse(text)
     assert "4 sensors" in capsys.readouterr().out
     assert main(["-n", "50", "--side", "20", "-o", str(out)]) == 1   # cannot place
+    assert main(["-n", "3", "--platform", "z1", "-o", str(out)]) == 0
+    assert "Z1MoteType" in out.read_text()

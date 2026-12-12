@@ -41,8 +41,14 @@ sleep 2
 mapfile -t MOTES < <(grep -o "sensor n[0-9]* boot" "$MOTE_LOG" | grep -o "[0-9]\+" | sort -nu)
 echo "  sensor motes: ${MOTES[*]}"
 
-# mote N has address fd00::20N:N:N:N with N in hex (SPEC §2)
-addr() { local h; h=$(printf '%x' "$1"); echo "fd00::20$h:$h:$h:$h"; }
+# Cooja mote N has address fd00::20N:N:N:N with N in hex (SPEC §2); an emulated Z1 mote has
+# fd00::c30c:0:0:N (wsn/tools/gen_topology.py). The platform comes from the .csc in $CSC.
+CSC_HOST="$REPO/${CSC:-}"; CSC_HOST="${CSC_HOST/\/home\/user\/wsn-mqtt\//}"
+if [ -n "${CSC:-}" ] && grep -q Z1MoteType "$CSC_HOST" 2>/dev/null; then
+  addr() { printf 'fd00::c30c:0:0:%x\n' "$1"; }
+else
+  addr() { local h; h=$(printf '%x' "$1"); echo "fd00::20$h:$h:$h:$h"; }
+fi
 
 echo "== 3. ping from fog-a"
 for a in fd00::1 fd00::201:1:1:1; do

@@ -12,7 +12,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 REPS=${REPS:-3}
-export RESULTS=${RESULTS:-experiments/results/sweep2}
+# PLATFORM=z1 (see run.sh): same runs on Z1 sensors, results by default in experiments/results/z1/sweep2
+if [ "${PLATFORM:-cooja}" = cooja ]; then DEFAULT_RESULTS=experiments/results/sweep2; else DEFAULT_RESULTS=experiments/results/$PLATFORM/sweep2; fi
+export RESULTS=${RESULTS:-$DEFAULT_RESULTS}
 SCEN=experiments/scenarios/s2-n25.env
 SUMMARY=$RESULTS/summary.txt
 mkdir -p "$RESULTS"

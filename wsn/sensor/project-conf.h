@@ -41,4 +41,13 @@
 #define ENERGEST_CONF_ON     1
 #define UIP_CONF_STATISTICS  1                              /* uip_stat.ip.sent/recv/forwarded */
 
+/* Emulated Z1 sensors with a Cooja-mote border router: the BR radio has no hardware auto-ACK,
+ * it sends a software ACK (CSMA_CONF_SEND_SOFT_ACK in platform/cooja), which reaches the Z1 after
+ * the CSMA default of RTIMER_SECOND/2500 = 0.4 ms. The Z1 then counts every unicast to the BR
+ * as lost and never gets its DAO through. Wait as long as Cooja motes do (2 ms). */
+#ifdef CONTIKI_TARGET_Z1
+#define CSMA_CONF_ACK_WAIT_TIME                (RTIMER_SECOND / 500)
+#define CSMA_CONF_AFTER_ACK_DETECTED_WAIT_TIME (RTIMER_SECOND / 1500)
+#endif
+
 #endif /* PROJECT_CONF_H_ */
