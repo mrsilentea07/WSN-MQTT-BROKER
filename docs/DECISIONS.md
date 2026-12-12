@@ -454,8 +454,8 @@ exponential backoff αντί για failover (σβήνει την καταιγί
 ### #D26 · 2026-12-12 · Αισθητήρες σε emulated Zolertia Z1 (ο border router μένει Cooja mote)
 **Πρόβλημα:** με Cooja motes ο κώδικας τρέχει native στον host: δεν ελέγχεται αν χωράει σε πραγματικό κόμβο
 (flash, RAM, στοίβα), ο χρόνος CPU είναι μηδενικός και το ράδιο είναι ιδανικό. Για πιο αξιόπιστα αποτελέσματα οι
-αισθητήρες τρέχουν σε emulated motes (MSPSim, κύκλο προς κύκλο). Το Sky δεν χωρούσε (flash ~50,6 KB από ~49,1 KB),
-ενώ το Z1 χωράει χωρίς αλλαγές: text 49,9 KB από 92 KB, data+bss 6,7 KB από 8 KB.
+αισθητήρες τρέχουν σε emulated motes (MSPSim, κύκλο προς κύκλο). Το Z1 χωράει
+χωρίς αλλαγές: text 49,9 KB από 92 KB, data+bss 6,7 KB από 8 KB.
 **Απόφαση:** `wsn/tools/gen_topology.py --platform z1` βγάζει την ίδια τοπολογία (ίδιο seed, ίδιες θέσεις) με
 αισθητήρες Z1 (`wsn/sim/gen/z1-nN-sS.csc`). Ο border router μένει Cooja mote: το Contiki-NG δεν τον χτίζει για z1
 (`PLATFORMS_EXCLUDE = z1`) και σε πραγματική εγκατάσταση το gateway είναι μεγαλύτερη συσκευή. Ο runner διαλέγει

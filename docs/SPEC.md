@@ -38,6 +38,7 @@
 |---|---|---|
 | WSN prefix | `fd00::/64` | Από tunslip6 |
 | Border router (mote 1) | `fd00::201:1:1:1` | Ο mote N έχει `fd00::20N:N:N:N` (hex) |
+| Αισθητήρας Z1 (mote N) | `fd00::c30c:0:0:N` | Μόνο με `PLATFORM=z1` (#D26): MAC `c1:0c:00:00:00:00:00:N` από το platform/z1. Ο BR μένει Cooja mote |
 | tun0 στο cooja | `fd00::1` | tunslip6 `-v1 -a 127.0.0.1 fd00::1/64` (#D8) · pacing 1 πακέτο / 20 ms προς το WSN (#D12) |
 | Docker network `wsnfog` | `fd01::/64` | user-defined bridge, `enable_ipv6: true` |
 | cooja (eth0) | `fd01::2` | Router προς `fd00::/64` |
@@ -395,7 +396,7 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 
 | component | events |
 |---|---|
-| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover from= to= reason=`, `pingreq`, `pingresp rtt_ms=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=` |
+| sensor | `connect`, `connack`, `register`, `regack`, `pub`, `puback rtt_ms=`, `retx`, `pub_fail`, `gwinfo gw=`, `failover from= to= reason=`, `pingreq`, `pingresp rtt_ms=`, `energest cpu= lpm= tx= rx=`, `stats msg_tx= msg_rx= bytes_tx= bytes_rx= ip_sent= ip_recv= ip_fwd=`, `stack used= reserved=` (μόνο Z1) |
 | broker | `rx type=`, `tx type=`, `dup`, `drop reason=`, `client_lost`, `fwd`· B1: `redirect gw_addr= gw_id= clients=`, `redirect_again client= gw_addr=`· migration: `freeze clients=`, `unfreeze held=`, `release clients=`, `state_adopt version= clients=` |
 | agent | `mig_start mig_id= dst= clients=`, `mig_phase mig_id= phase=` (πηγή: `preparing`, `precopy`, `snapshot version= clients= size_bytes=`, `delta round= ops= version= size_bytes=`, `precopy_done rounds= last_ops= version= size_bytes= sent_bytes= duration_ms=`, `frozen`, `activated final_ops= downtime_ms= held=`, `forwarding`· προορισμός: `shadow clients= src_gw= est_size_bytes=`, `frozen`, `active clients=`, `release clients=`, `closed reason=`), `mig_done mig_id= downtime_ms= size_bytes= clients= rounds= final_ops= forwarded= forward_ms= forward_end=quiet\|tfwd\|error duration_ms=`, `mig_abort mig_id= reason= phase=` |
 | controller | `sample node= load= over= load_avg= busy_avg=` (+ τα πεδία του `/metrics`), `decide src= dst= load= load_avg= dst_load= busy= predicted= mig_id= action=` (`load` = τελευταίο δείγμα, τα υπόλοιπα = μέσοι όροι του παραθύρου, #D23), `cooldown src=`, `no_target src=`, `no_clients src=`, `warmup src= samples= window=`, `no_gain src= dst= load= load_avg= dst_load= busy= predicted=`, `migrate_req src= dst= mig_id= status= accepted=`, `redirect_req src= dst= status= accepted= clients=` |
@@ -406,7 +407,7 @@ datagram με ένα JSON object** (UTF-8, χωρίς newline):
 | runner (state sweep) | node `sweep`: `point n= clients= topics= src= dst=`, `ready n= ok= failed=`, `migrate n= src= dst=`, `mig_done n= mig_id=`, `cleared n=`, `point_fail n= reason=`, `end points=` με `sim_us=` (`experiments/state_sweep.sh`, πίνακας: `analysis/state_sweep.py`) |
 | runner (M3) | `p0_baseline`, `p1_load`, `p2_overload`, `p3_recovery`, `end` με `sim_us=` (χρόνος Cooja τη στιγμή της φάσης, για χωρισμό των logs ανά φάση· `experiments/m3_b0.sh`, #D15) |
 
-Τα `energest` και `stats` γράφονται κάθε `STATS_INTERVAL` (60 s) με **αθροιστικές τιμές από την εκκίνηση**: χρόνοι σε ms, `msg_*`/`bytes_*` = datagrams MQTT-SN του client, `ip_*` = πακέτα IPv6 (`uip_stat`, `ip_fwd` = προωθημένα για άλλους κόμβους). Στα Cooja motes το CPU είναι πάντα ενεργό (`lpm=0`) και ο ασύρματος (CSMA) ακούει συνεχώς, οπότε για την ενέργεια συγκρίνουμε `tx` και τους μετρητές.
+Τα `energest` και `stats` γράφονται κάθε `STATS_INTERVAL` (60 s) με **αθροιστικές τιμές από την εκκίνηση**: χρόνοι σε ms, `msg_*`/`bytes_*` = datagrams MQTT-SN του client, `ip_*` = πακέτα IPv6 (`uip_stat`, `ip_fwd` = προωθημένα για άλλους κόμβους). Στα Cooja motes το CPU είναι πάντα ενεργό (`lpm=0`) και ο ασύρματος (CSMA) ακούει συνεχώς, οπότε για την ενέργεια συγκρίνουμε `tx` και τους μετρητές. Στους Z1 (#D26) οι χρόνοι είναι του εξομοιωμένου MSP430 και CC2420: το `cpu` είναι ο πραγματικός χρόνος επεξεργασίας και το `lpm` ο ύπνος του επεξεργαστή, ενώ ο ασύρματος εξακολουθεί να ακούει συνεχώς (CSMA χωρίς duty cycling). Το `stack` (κάθε `STATS_INTERVAL`, μόνο όπου είναι ενεργό το stack-check του Contiki-NG, δηλ. Z1): `used` = μέγιστη στοίβα από την εκκίνηση, `reserved` = μνήμη που μένει για στοίβα, σε bytes.
 
 Ο συγχρονισμός ρολογιών γίνεται μέσω του `runner sync` (γεγονός στην αρχή κάθε run, που τυπώνει μαζί sim και wall time).
 

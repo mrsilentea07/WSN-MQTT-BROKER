@@ -97,7 +97,7 @@ def test_render_z1_sensors_br_stays_cooja():
     assert ids == [("org.contikios.cooja.mspmote.interfaces.MspMoteID", i) for i in range(2, 6)]
     assert [int(x.text) for x in br.iter("id")] == [1]
     with pytest.raises(ValueError):
-        render(place(3, 1), platform="sky")
+        render(place(3, 1), platform="msp430")
 
 
 def test_cli_writes_file(tmp_path, capsys):
