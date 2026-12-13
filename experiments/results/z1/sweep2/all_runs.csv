@@ -1,0 +1,4 @@
+scenario,run,commit,ok,sensors,load,ctrl_mode,publish_qos,publish_interval_s,full_reconnect,window_s,sent,acked,failed,pending,retx,recv,dups,pdr,rtt_avg_ms,rtt_p50_ms,rtt_p95_ms,rtt_max_ms,gwinfo,failovers,tx_ms_avg,move_kind,migrations,mig_aborts,mig_downtime_ms,mig_size_bytes,mig_rounds,mig_forwarded,mig_forward_ms,mig_duration_ms,gap_mig_max_ms,gap_mig_avg_ms,loss_mig,ol_sent,ol_lost,ctrl_decisions
+s2-n25,20261213-182717,fdacb58,1,25,state_sweep,B0,1,10,0,159.4,389,389,0,0,1,389,0,100.0,155.2,148,250,476,100,0,46.6,mig,4,0,1,5666,1,2,15632,15635,10899,10190.2,0,,,0
+s2-n25,20261213-183120,fdacb58,1,25,state_sweep,B0,1,10,0,157.1,385,385,0,0,4,385,0,100.0,157.8,148,265,476,100,0,52.9,mig,4,0,1,5706,1,2,15901,15904,10579,10239.2,0,,,0
+s2-n25,20261213-183531,fdacb58,1,25,state_sweep,B0,1,10,0,159.2,389,389,0,0,8,389,0,100.0,166.8,148,289,1382,100,0,53.7,mig,4,0,1,5694,1,6,18648,18652,14311,10844.5,0,,,0

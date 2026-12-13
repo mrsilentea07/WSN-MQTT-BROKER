@@ -1,7 +1,8 @@
 # WSN-MQTT-BROKER
 
 Δίκτυα ΙΙ 2026-27, Θέμα 2: live migration κατάστασης MQTT-SN broker ανάμεσα σε Fog Nodes
-(Docker), με WSN προσομοιωμένο στο Cooja (Contiki-NG). Πηγή αλήθειας: [`docs/SPEC.md`](docs/SPEC.md).
+(Docker), με WSN προσομοιωμένο στο Cooja (Contiki-NG). Οι αισθητήρες τρέχουν είτε ως Cooja motes (native,
+default) είτε ως emulated Zolertia Z1 (MSPSim, #D26): όλα τα πειράματα έγιναν και με τις δύο. Πηγή αλήθειας: [`docs/SPEC.md`](docs/SPEC.md).
 Αποφάσεις: [`docs/DECISIONS.md`](docs/DECISIONS.md). Οδηγίες για LLM: [`CLAUDE.md`](CLAUDE.md).
 
 ## Τι σηκώνεται
@@ -78,6 +79,41 @@ docker exec subscriber python -c "import urllib.request as u; print(u.urlopen(u.
 # Μόνο η πλευρά Fog, χωρίς Cooja (ανάπτυξη broker με τον ψεύτικο αισθητήρα)
 docker compose -f docker/compose.yaml up -d --no-deps fog-a subscriber
 docker exec subscriber python /app/loadgen/fake_sensor.py --broker fd01::10 --count 5 --qos 0
+```
+
+## Πλατφόρμα αισθητήρων: Cooja mote ή Z1 (#D26)
+Ο ίδιος κώδικας (`wsn/sensor/`) χτίζεται και για τις δύο. Ο border router μένει πάντα Cooja mote.
+
+| | Cooja mote (default) | Z1 (emulated, MSPSim) |
+|---|---|---|
+| Τοπολογίες | `wsn/sim/gen/nN-sS.csc` | `wsn/sim/gen/z1-nN-sS.csc` (ίδιες θέσεις, ίδιο seed) |
+| Δημιουργία | `python3 -m wsn.tools.gen_topology -n 25 --seed 1` | `python3 -m wsn.tools.gen_topology -n 25 --seed 1 --platform z1` |
+| Διεύθυνση αισθητήρα N | `fd00::20N:N:N:N` | `fd00::c30c:0:0:N` |
+| Τι μετράει επιπλέον | – | στοίβα (`stack` στο log), πραγματικός χρόνος CPU/ράδιο (Energest) |
+| Αποτελέσματα | `experiments/results/{main,sweep1,sweep2}` | `experiments/results/z1/{main,sweep1,sweep2}` |
+
+```bash
+# Ένα run σε Z1: ο runner αλλάζει μόνος του το CSC του σεναρίου σε z1-*.csc
+PLATFORM=z1 experiments/run.sh experiments/scenarios/z1-smoke-n10.env
+# Ολόκληρα τα πειράματα σε Z1 (ίδια σενάρια)
+PLATFORM=z1 experiments/main_table.sh
+PLATFORM=z1 experiments/sweep1.sh
+PLATFORM=z1 experiments/sweep2.sh
+```
+Δεν τρέχουν δύο stacks μαζί (ίδιο Docker network και ονόματα containers).
+
+## Πειράματα και αποτελέσματα
+| Πείραμα | Runner | Τι αλλάζει | Runs |
+|---|---|---|---|
+| Κύριος πίνακας | `experiments/main_table.sh` | σύστημα B0 / B1 / P (ctrl) × 10 / 25 / 50 αισθητήρες | 27 (3 επαναλήψεις) |
+| Sweep 1 | `experiments/sweep1.sh` | διάστημα publish 2 / 10 / 30 s, B1 και P, n25 | 18 |
+| Sweep 2 | `experiments/sweep2.sh` | μέγεθος κατάστασης 0 / 10 / 100 / 500 ψευδο-clients, n25 | 3 (12 migrations) |
+
+Στο git μπαίνουν μόνο τα συγκεντρωτικά (`all_runs.csv`, `summary.txt`, `state_sweep_all.csv`) για κάθε
+πλατφόρμα· τα raw logs των runs μένουν τοπικά (gitignored). Γραφήματα με mean ± 95% CI:
+```bash
+python3 -m analysis.final_plots                                                        # Cooja -> docs/figures/
+python3 -m analysis.final_plots --results experiments/results/z1 --out docs/figures/z1  # Z1
 ```
 
 ## Πού βλέπω τι γίνεται
