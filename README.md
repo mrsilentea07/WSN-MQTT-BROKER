@@ -1,148 +1,95 @@
-# WSN-MQTT-BROKER
+# WSN-MQTT-BROKER — live migration of an MQTT-SN broker between fog nodes
 
-Δίκτυα ΙΙ 2026-27, Θέμα 2: live migration κατάστασης MQTT-SN broker ανάμεσα σε Fog Nodes
-(Docker), με WSN προσομοιωμένο στο Cooja (Contiki-NG). Οι αισθητήρες τρέχουν είτε ως Cooja motes (native,
-default) είτε ως emulated Zolertia Z1 (MSPSim, #D26): όλα τα πειράματα έγιναν και με τις δύο. Πηγή αλήθειας: [`docs/SPEC.md`](docs/SPEC.md).
-Αποφάσεις: [`docs/DECISIONS.md`](docs/DECISIONS.md). Οδηγίες για LLM: [`CLAUDE.md`](CLAUDE.md).
+A wireless sensor network sends its data over **MQTT-SN** to a broker on a **fog node**.
+When that node gets overloaded, a controller **moves the broker's state live** to another
+fog node: the client sessions, the subscriptions and the topic IDs. The sensors switch over without
+reconnecting and without losing messages.
 
-## Τι σηκώνεται
+*Started as a Computer Networks II project (ECE, AUTh, 2026–27).*
+*[Ελληνική τεκμηρίωση → `README.el.md`](README.el.md) · full specification in [`docs/SPEC.md`](docs/SPEC.md).*
 
-| Container | IPv6 | Τι τρέχει |
+## Highlights
+
+- **A complete, reproducible system** that starts with one command (`docker compose up`): an IPv6 sensor network in Cooja (Contiki-NG), routed through `tunslip6` to Docker containers running the brokers, the controller and a subscriber.
+- **Live migration in the style of VM migration**: snapshot, then delta rounds while the broker keeps running, then a short freeze, then activation. Packets that still reach the old broker are forwarded to the new one.
+- **The downtime is a few milliseconds**: from 1 ms to 14 ms as the state grows to 525 clients (115 KB snapshot).
+- **No messages are lost during migration.** With the baseline that makes clients reconnect, about 10 messages are lost per migration when sensors publish every 2 s.
+- **It runs on two sensor platforms**: Cooja motes, and Zolertia Z1 emulated in MSPSim, which also gives the stack depth and CPU/radio energy (Energest).
+
+## Architecture
+
+```
+ Cooja (Contiki-NG)                         Docker network fd01::/64
+ ┌──────────────────────────┐       ┌──────────┐  live migration  ┌──────────┐
+ │ sensors: MQTT-SN clients │       │  fog-a   │ ───────────────▶ │  fog-b   │
+ │   (C, RPL / 6LoWPAN)     │──UDP─▶│ broker + │     TCP 7000     │ broker + │
+ │ border router            │       │  agent   │                  │  agent   │
+ └────────────┬─────────────┘       └────▲─────┘                  └────▲─────┘
+       SLIP → tunslip6 → tun0            │ /metrics every 1 s          │
+                                    ┌────┴─────────────────────────────┴───┐
+                                    │ controller: decides when and where   │
+                                    └──────────────────────────────────────┘
+                                         subscriber: receives all data
+```
+
+| component | language | what it does |
 |---|---|---|
-| `cooja` | `fd01::2` | Cooja (default `wsn/sim/m2-5sensors.csc`: border router + 5 αισθητήρες) + `tunslip6` → `tun0` `fd00::1`. Router WSN ↔ Docker |
-| `fog-a` / `fog-b` | `fd01::10` / `::11` | MQTT-SN broker + agent (`python -m fog.broker`, UDP 1884, HTTP 8000), route `fd00::/64 via fd01::2` |
-| `controller` | `fd01::20` | Controller (`python -m controller.controller`): `/metrics` κάθε 1 s, αποφάσεις migration (SPEC §7) |
-| `subscriber` | `fd01::30` | Subscriber/logger (`python -m subscriber.subscriber`, UDP 1885) |
+| `wsn/sensor/` | C (Contiki-NG) | the MQTT-SN client state machine: CONNECT, REGISTER, PUBLISH at QoS 0/1, and switching to a new gateway on GWINFO |
+| `fog/` | Python | the MQTT-SN broker, plus an agent that exposes metrics and runs the migration protocol |
+| `controller/` | Python | samples the load every second and starts a migration when a node stays over its threshold (with hysteresis and a cooldown) |
+| `subscriber/`, `loadgen/` | Python | the "cloud" consumer, and generators of fake sensors and synthetic state |
+| `experiments/`, `analysis/` | Bash, Python | scenario runner, CSV collection, and plots with 95% confidence intervals |
+| `tests/` | pytest | protocol parsing, broker state, and migration |
 
-Δίκτυα: WSN `fd00::/64` (στο Cooja), Docker network `wsnfog` `fd01::/64`.
+### The migration protocol
 
-## Προαπαιτούμενα (μία φορά)
-- Docker + Docker Compose v2.
-- Contiki-NG στο `~/contiki-ng` (αλλιώς `CNG_PATH=/άλλο/path`).
-- Το image του Cooja χτίζεται αυτόματα από το compose (`docker/cooja.Dockerfile`, βάση `contiker/contiki-ng`).
-
-## Πώς σηκώνεται
-
-```bash
-cd ~/WSN-MQTT-BROKER
-docker compose -f docker/compose.yaml up -d --build   # headless, όλα αυτόματα
-./docker/check-network.sh                              # έλεγχοι 3-5, τυπώνει PASS/FAIL
-docker compose -f docker/compose.yaml down             # κλείσιμο
+```
+ source A                                  destination B
+   │── PREPARE ───────────────────────────────▶│  capacity check
+   │── SNAPSHOT v0 ───────────────────────────▶│  import as a shadow copy
+   │── DELTA v0→v1 … (pre-copy rounds) ───────▶│  while A keeps serving
+   │── FREEZE + final DELTA ──────────────────▶│
+   │── ACTIVATE ──────────────────────────────▶│  B sends unicast GWINFO to every client
+   │   FORWARD late packets, then RELEASE      │
 ```
 
-Το `up -d` περιμένει το `cooja` να γίνει **healthy** (το `tun0` έχει `fd00::1` και ο border router
-απαντά σε ping) και μετά ξεκινά τα fog. Η πρώτη εκκίνηση χτίζει το firmware και αργεί λίγο
-(έως ~1–2 λεπτά).
+## Results
 
-### Παραλλαγές
-```bash
-# Με παράθυρο Cooja (για ανάπτυξη). Η οθόνη στο laptop είναι :1. Πατάμε Start στο Cooja.
-xhost +local:docker
-COOJA_GUI=1 DISPLAY=:1 docker compose -f docker/compose.yaml up -d
+Three systems are compared on 10, 25 and 50 sensors, each run 3 times (mean ± 95% CI):
+**B0** has no migration, **B1** redirects the clients and makes them fully reconnect, and **P** is the proposed live migration.
 
-# Ρυθμίσεις firmware/δικτύου (περνούν από το compose στο cooja container· το build καθαρίζεται μόνο του)
-PUBLISH_QOS=0 docker compose -f docker/compose.yaml up -d      # αισθητήρες με QoS 0 (default 1)
-FULL_RECONNECT=1 docker compose -f docker/compose.yaml up -d   # B1: πλήρες reconnect σε GWINFO (default 0 = MIG)
-TUN_PACE_MS=0 docker compose -f docker/compose.yaml up -d      # χωρίς pacing στο tun0 (default 20, #D12)
-CSC=/home/user/wsn-mqtt/wsn/day2-border-router/day2.csc docker compose -f docker/compose.yaml up -d   # άλλη τοπολογία
-CSC=/home/user/wsn-mqtt/wsn/sim/gen/n25-s1.csc docker compose -f docker/compose.yaml up -d       # 25 αισθητήρες
-
-# Νέα τοπολογία: N αισθητήρες σε τυχαίες θέσεις με seed (πάντα συνδεδεμένη), real time,
-# προαιρετική διάρκεια (μετά η Cooja τελειώνει μόνη της και το container βγαίνει με 0)
-python3 -m wsn.tools.gen_topology -n 25 --seed 2 --duration 600     # -> wsn/sim/gen/n25-s2.csc
-
-# Controller: B0 (default) μόνο καταγράφει, B1 στέλνει POST /redirect, MIG POST /migrate στην πηγή
-# (#D14, #D22); AVG_WINDOW = δείγματα για τον μέσο φόρτο / busy (#D23)
-CTRL_MODE=MIG HIGH=70 LOW=40 N_SAMPLES=3 AVG_WINDOW=10 COOLDOWN_S=30 docker compose -f docker/compose.yaml up -d
-
-# Πείραμα από αρχείο σεναρίου: up → αναμονή ACTIVE → φόρτος → logs στο experiments/results/ → down (#D18)
-experiments/run.sh experiments/scenarios/smoke-n10.env
-
-# Ένα live migration fog-a → fog-b μέσα από τον runner (#D19)
-experiments/run.sh experiments/scenarios/mig-n10.env
-
-# Αποτελέσματα σε CSV: ανά run (nodes.csv, run.csv) και όλα μαζί (experiments/results/all_runs.csv, #D20)
-python3 -m analysis.parse_run experiments/results/mig-n10/<ώρα>
-python3 -m analysis.collect
-
-# Γραφήματα ενός run (στον host, matplotlib από το requirements-analysis.txt): timeline.png, energy.png
-python3 -m analysis.plots experiments/results/mig-n10/<ώρα>
-
-# Χρόνος migration ως προς το μέγεθος της κατάστασης: K ψευδο-clients × T topics ανά σημείο,
-# ένα migration ανά σημείο, πίνακας state_sweep.csv (loadgen/stateload.py)
-experiments/run.sh experiments/scenarios/state-sweep-n10.env
-python3 -m analysis.state_sweep experiments/results/state-sweep-n10/<ώρα>
-
-# Live migration με το χέρι σε stack που τρέχει (#D17, #D19)
-docker exec subscriber python -c "import urllib.request as u; print(u.urlopen(u.Request('http://[fd01::10]:8000/migrate', b'{\"dst\": \"fd01::11\", \"clients\": \"all\"}', method='POST')).read())"
-
-# Μόνο η πλευρά Fog, χωρίς Cooja (ανάπτυξη broker με τον ψεύτικο αισθητήρα)
-docker compose -f docker/compose.yaml up -d --no-deps fog-a subscriber
-docker exec subscriber python /app/loadgen/fake_sensor.py --broker fd01::10 --count 5 --qos 0
-```
-
-## Πλατφόρμα αισθητήρων: Cooja mote ή Z1 (#D26)
-Ο ίδιος κώδικας (`wsn/sensor/`) χτίζεται και για τις δύο. Ο border router μένει πάντα Cooja mote.
-
-| | Cooja mote (default) | Z1 (emulated, MSPSim) |
+| | B1 (reconnect) | P (live migration) |
 |---|---|---|
-| Τοπολογίες | `wsn/sim/gen/nN-sS.csc` | `wsn/sim/gen/z1-nN-sS.csc` (ίδιες θέσεις, ίδιο seed) |
-| Δημιουργία | `python3 -m wsn.tools.gen_topology -n 25 --seed 1` | `python3 -m wsn.tools.gen_topology -n 25 --seed 1 --platform z1` |
-| Διεύθυνση αισθητήρα N | `fd00::20N:N:N:N` | `fd00::c30c:0:0:N` |
-| Τι μετράει επιπλέον | – | στοίβα (`stack` στο log), πραγματικός χρόνος CPU/ράδιο (Energest) |
-| Αποτελέσματα | `experiments/results/{main,sweep1,sweep2}` | `experiments/results/z1/{main,sweep1,sweep2}` |
+| longest data gap during migration, 25 sensors | 14.5 s | **10.2 s** (one publish interval: no publish is missed) |
+| longest data gap, 50 sensors | 30.1 s | **11.1 s** |
+| messages lost per migration, 2 s publish interval | 10.3 | **0** |
+| delivery ratio, 50 sensors | 94.5% | **99.98%** |
+
+| state moved (clients) | 25 | 125 | 525 |
+|---|---:|---:|---:|
+| snapshot size | 5.7 KB | 27.5 KB | 115 KB |
+| downtime (freeze → activate) | 1 ms | 3 ms | 14 ms |
+
+<p align="center">
+  <img src="docs/figures/main_gap.png" width="49%" alt="Data gap during migration">
+  <img src="docs/figures/s2_times.png" width="49%" alt="Migration times as the state grows">
+</p>
+
+The Cooja and Z1 results are compared in [`docs/z1_vs_cooja.md`](docs/z1_vs_cooja.md), and every design decision is recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+## Quick start
+
+You need Docker with Compose v2, and [Contiki-NG](https://github.com/contiki-ng/contiki-ng) in `~/contiki-ng` (or set `CNG_PATH`).
 
 ```bash
-# Ένα run σε Z1: ο runner αλλάζει μόνος του το CSC του σεναρίου σε z1-*.csc
-PLATFORM=z1 experiments/run.sh experiments/scenarios/z1-smoke-n10.env
-# Ολόκληρα τα πειράματα σε Z1 (ίδια σενάρια)
-PLATFORM=z1 experiments/main_table.sh
-PLATFORM=z1 experiments/sweep1.sh
-PLATFORM=z1 experiments/sweep2.sh
-```
-Δεν τρέχουν δύο stacks μαζί (ίδιο Docker network και ονόματα containers).
-
-## Πειράματα και αποτελέσματα
-| Πείραμα | Runner | Τι αλλάζει | Runs |
-|---|---|---|---|
-| Κύριος πίνακας | `experiments/main_table.sh` | σύστημα B0 / B1 / P (ctrl) × 10 / 25 / 50 αισθητήρες | 27 (3 επαναλήψεις) |
-| Sweep 1 | `experiments/sweep1.sh` | διάστημα publish 2 / 10 / 30 s, B1 και P, n25 | 18 |
-| Sweep 2 | `experiments/sweep2.sh` | μέγεθος κατάστασης 0 / 10 / 100 / 500 ψευδο-clients, n25 | 3 (12 migrations) |
-
-Στο git μπαίνουν μόνο τα συγκεντρωτικά (`all_runs.csv`, `summary.txt`, `state_sweep_all.csv`) για κάθε
-πλατφόρμα· τα raw logs των runs μένουν τοπικά (gitignored). Γραφήματα με mean ± 95% CI:
-```bash
-python3 -m analysis.final_plots                                                        # Cooja -> docs/figures/
-python3 -m analysis.final_plots --results experiments/results/z1 --out docs/figures/z1  # Z1
-```
-Σύγκριση των δύο πλατφορμών: `docs/z1_vs_cooja.md`.
-
-## Πού βλέπω τι γίνεται
-| Τι | Εντολή |
-|---|---|
-| Log broker (SPEC §8) | `docker logs -f fog-a` |
-| Έξοδος motes (`sim_time_us mote_id γραμμή`) | `tail -f logs/motes.log` |
-| Cooja / tunslip6 | `docker logs -f cooja` |
-| Κατάσταση / health | `docker compose -f docker/compose.yaml ps` |
-| Φόρτος brokers (`/metrics`, SPEC §6) | `docker exec subscriber python -m fog.watch fd01::10 fd01::11` |
-| Τεχνητό κόστος ανά μήνυμα (#D13) | `docker exec subscriber python -m fog.watch --set 20 fd01::10` |
-| Αποφάσεις controller | `grep -v " sample " logs/controller.log` (όλα: `tail -f logs/controller.log`) |
-
-## Tests (pytest)
-```bash
-docker run --rm --sysctl net.ipv6.conf.all.disable_ipv6=0 -e PYTHONDONTWRITEBYTECODE=1 \
-  -v "$PWD":/app -w /app --user "$(id -u):$(id -g)" -e HOME=/tmp wsn-mqtt-fog-a \
-  sh -c "pip install -q --user -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider"
+docker compose -f docker/compose.yaml up -d --build   # headless; the first build takes 1–2 minutes
+./docker/check-network.sh                              # end-to-end checks, prints PASS/FAIL
+experiments/run.sh experiments/scenarios/mig-n10.env   # one live migration fog-a → fog-b, logs in experiments/results/
+docker compose -f docker/compose.yaml down
 ```
 
-## Παγίδες
-- Ανοιχτό παλιό Cooja (`~/bin/cooja.sh`): κλείσ' το πριν το `up`. Μοιράζεται το `~/contiki-ng` και
-  κρατά το lock του Gradle (`Timeout waiting to lock file hash cache`), οπότε το cooja container πεθαίνει.
-- Πριν από κάθε μέτρηση κάνε restart τον subscriber (`up -d --force-recreate subscriber`): το
-  `m2_summary` διαβάζει το `subscriber.log` από το τελευταίο `start`, και τα seq κάθε run ξεκινούν από 1.
-- Μην κάνεις build με `docker exec cooja make ...` ως root: αφήνει root-owned `build/` και
-  `~/.cache/ccache`. Χρησιμοποίησε `docker exec -u user cooja ...`.
-- Το `docker/cooja-start.sh` αντιγράφεται **μέσα στο image** του cooja: μετά από αλλαγή του χρειάζεται
-  `up -d --build` (αλλιώς τρέχει το παλιό). Έλεγχος pacing: `docker exec cooja tc qdisc show dev tun0`.
-- Τα αρχεία του repo μέσα στα Python containers είναι read-only (`/app`). Οι αλλαγές κώδικα
-  φαίνονται με `docker compose restart fog-a`, χωρίς rebuild.
+All the options are in [`README.el.md`](README.el.md) (in Greek): the GUI mode, QoS, the B1 mode, the Z1 platform, generated topologies and the full experiment suites.
+
+## Tech
+
+C · Contiki-NG · Cooja · MSPSim (Zolertia Z1) · RPL / 6LoWPAN · IPv6 · MQTT-SN · Python (asyncio) · Docker Compose · pytest · matplotlib
