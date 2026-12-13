@@ -115,6 +115,7 @@ PLATFORM=z1 experiments/sweep2.sh
 python3 -m analysis.final_plots                                                        # Cooja -> docs/figures/
 python3 -m analysis.final_plots --results experiments/results/z1 --out docs/figures/z1  # Z1
 ```
+Σύγκριση των δύο πλατφορμών: `docs/z1_vs_cooja.md`.
 
 ## Πού βλέπω τι γίνεται
 | Τι | Εντολή |
