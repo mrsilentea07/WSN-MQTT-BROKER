@@ -5,7 +5,7 @@ When that node gets overloaded, a controller **moves the broker's state live** t
 fog node: the client sessions, the subscriptions and the topic IDs. The sensors switch over without
 reconnecting and without losing messages.
 
-*Started as a Computer Networks II project (ECE, AUTh, 2026–27).*
+*Technical report (in Greek): [`docs/report/report.pdf`](docs/report/report.pdf).*
 *[Ελληνική τεκμηρίωση → `README.el.md`](README.el.md) · full specification in [`docs/SPEC.md`](docs/SPEC.md).*
 
 ## Highlights
