@@ -1,0 +1,510 @@
+% Report (Greek) — Networks II 2026-27, Topic 2
+% Build: cd docs/report && latexmk -lualatex report.tex   (or: lualatex report.tex twice)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setdefaultlanguage{greek}
+\setotherlanguage{english}
+\setmainfont{Noto Serif}
+\setsansfont{Noto Sans}
+\setmonofont{DejaVu Sans Mono}[Scale=0.85]
+\newfontfamily\greekfont{Noto Serif}
+\newfontfamily\greekfontsf{Noto Sans}
+\newfontfamily\greekfonttt{DejaVu Sans Mono}[Scale=0.85]
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../figures/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\pmm}{\ensuremath{\pm}}
+
+\title{\textbf{Live Migration κατάστασης MQTT-SN Broker\\και εξισορρόπηση φόρτου σε κόμβους Fog}\\[6pt]
+\large Δίκτυα Υπολογιστών ΙΙ, 2026--27 · Προαιρετική εργασία, Θέμα 2}
+\author{[Ονοματεπώνυμο] · ΑΕΜ [....]\\ Τμήμα Ηλεκτρολόγων Μηχανικών και Μηχανικών Υπολογιστών, ΑΠΘ}
+\date{Πρώτο προσχέδιο · Δεκέμβριος 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Σε ένα βιομηχανικό ασύρματο δίκτυο αισθητήρων (WSN) οι MQTT-SN brokers τοποθετούνται συχνά σε κόμβους
+Fog κοντά στο δίκτυο, για χαμηλή καθυστέρηση. Όταν ένας τέτοιος κόμβος υπερφορτωθεί, οι αισθητήρες
+πρέπει να αλλάξουν broker· με απλό reconnect χάνουν μηνύματα και ξοδεύουν ενέργεια σε νέο CONNECT/REGISTER.
+Σε αυτή την εργασία σχεδιάσαμε και υλοποιήσαμε έναν μηχανισμό \emph{live migration} της κατάστασης
+του broker (sessions, Topic IDs, MsgIds σε εκκρεμότητα) από έναν κόμβο Fog σε άλλον, με pre-copy,
+σύντομο πάγωμα και προώθηση, μαζί με έναν controller που ανιχνεύει την υπερφόρτωση και αποφασίζει πότε και
+πού γίνεται η μεταφορά. Οι αισθητήρες ανακατευθύνονται με unicast GWINFO χωρίς να ξανασυνδεθούν.
+Το σύστημα αξιολογήθηκε σε Contiki-NG/Cooja (Cooja motes και εξομοιωμένοι Zolertia Z1) με brokers σε
+Docker, σε 10, 25 και 50 αισθητήρες. Με live migration το PDR ήταν 100\% σε όλα τα runs στους Z1
+(99.98\% κατά μέσο όρο στα Cooja motes), το κενό στον παραλήπτη ίσο με ένα διάστημα δημοσίευσης και ο
+χρόνος πλήρους παγώματος 1--14\,ms ακόμα και με 525 clients στην κατάσταση. Η βασική λύση με reconnect έχασε
+έως 1.1\% των μηνυμάτων (Z1) και σε μία επανάληψη με 50 κόμβους κατέρρευσε σε καταιγίδα επανασυνδέσεων.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Εισαγωγή}
+
+Το MQTT-SN \cite{mqttsn} είναι η εκδοχή του MQTT για συσκευές με περιορισμένους πόρους: τρέχει πάνω από UDP,
+αντικαθιστά τα ονόματα topics με αριθμητικά Topic IDs των 2 bytes και κρατά την κατάσταση κάθε client
+(session, Topic IDs, μηνύματα QoS~1 σε εκκρεμότητα) στον broker/gateway. Σε αρχιτεκτονικές Fog
+Computing \cite{bonomi} ο broker τρέχει σε ενδιάμεσο κόμβο κοντά στο WSN, ώστε η καθυστέρηση να μένει χαμηλή.
+
+Το πρόβλημα είναι ότι ο κόμβος Fog μοιράζεται τους πόρους του με άλλες εφαρμογές και μπορεί να υπερφορτωθεί.
+Τότε οι αισθητήρες πρέπει να εξυπηρετηθούν από άλλον broker. Η απλή λύση (ο client ξανασυνδέεται με νέο CONNECT
+και ξαναδηλώνει τα topics του) έχει τρία μειονεκτήματα: (α) ό,τι ήταν σε πτήση χάνεται, (β) υπάρχει κενό στη ροή
+δεδομένων όσο γίνεται η επανασύνδεση και (γ) κάθε αισθητήρας ξοδεύει ενέργεια σε επιπλέον μηνύματα. Με πολλούς
+αισθητήρες ταυτόχρονα, οι επανασυνδέσεις μπορεί να φορτώσουν το ίδιο το mesh.
+
+\paragraph{Στόχος.} Να μεταφέρεται η κατάσταση του broker από τον υπερφορτωμένο κόμβο σε λιγότερο φορτωμένο,
+χωρίς ο αισθητήρας να ξανασυνδεθεί και χωρίς απώλεια δεδομένων, με την απόφαση να παίρνεται αυτόματα.
+
+\paragraph{Συνεισφορές.}
+\begin{itemize}
+  \item Broker MQTT-SN σε Python/asyncio με εξαγώγιμη κατάσταση ανά client και agent για metrics και εντολές.
+  \item Πρωτόκολλο live migration ανάμεσα σε brokers (PREPARE, SNAPSHOT, DELTA, FREEZE, ACTIVATE, FORWARD,
+        RELEASE) με rollback πριν από την ενεργοποίηση.
+  \item MQTT-SN client σε C για Contiki-NG που δέχεται ανακατεύθυνση με unicast GWINFO και συνεχίζει με
+        τα ίδια Topic IDs, χωρίς νέο CONNECT/REGISTER.
+  \item Controller με κατώφλια, παράθυρο μέσων όρων, cooldown και έλεγχο κέρδους κατά του ping-pong.
+  \item Πλήρες πειραματικό πλαίσιο (σενάρια, runner, parser, γραφήματα) και σύγκριση με δύο baselines σε
+        δύο πλατφόρμες αισθητήρων.
+\end{itemize}
+
+Ο κώδικας, οι προδιαγραφές (\code{docs/SPEC.md}) και το αρχείο αποφάσεων (\code{docs/DECISIONS.md},
+αναφορές της μορφής \#D$n$ στο κείμενο) βρίσκονται στο αποθετήριο \code{WSN-MQTT-BROKER}.
+
+% =====================================================================
+\section{Υπόβαθρο}
+
+\paragraph{MQTT-SN.} Τα μηνύματα που χρησιμοποιούμε είναι CONNECT/CONNACK, REGISTER/REGACK, PUBLISH/PUBACK
+(QoS~0 και~1), PINGREQ/PINGRESP, DISCONNECT και GWINFO/ADVERTISE. Τα Topic IDs είναι μέρος της session κάθε client,
+γι' αυτό η κατάσταση του broker είναι ουσιαστικά ανά client. Η ανακάλυψη gateway με SEARCHGW/ADVERTISE βασίζεται
+σε broadcast, που δεν περνά τον border router του RPL δικτύου.
+
+\paragraph{Contiki-NG και Cooja.} Οι αισθητήρες τρέχουν Contiki-NG \cite{contiki} με IPv6/6LoWPAN
+\cite{rfc6282} και δρομολόγηση RPL \cite{rfc6550}. Η Cooja \cite{cooja} προσομοιώνει το ασύρματο μέσο· οι κόμβοι
+είναι είτε \emph{Cooja motes} (ο κώδικας τρέχει native) είτε εξομοιωμένοι \emph{Zolertia Z1} (MSP430 + CC2420
+μέσω MSPSim \cite{mspsim}, ακρίβεια κύκλου ρολογιού). Ένας border router συνδέεται μέσω SLIP με το
+\code{tunslip6} και δίνει IPv6 σύνδεση με τον έξω κόσμο.
+
+\paragraph{Live migration.} Η ιδέα προέρχεται από τη μεταφορά εικονικών μηχανών \cite{clark}: η κατάσταση
+αντιγράφεται όσο το σύστημα δουλεύει (pre-copy), σε γύρους που στέλνουν μόνο ό,τι άλλαξε, και το σύστημα
+σταματά μόνο για ένα σύντομο τελικό βήμα (stop-and-copy). Εδώ η «μηχανή» είναι το σύνολο των sessions των
+clients.
+
+% =====================================================================
+\section{Αρχιτεκτονική}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners,align=center,font=\small,minimum height=0.9cm,fill=white},
+  grp/.style={draw,dashed,rounded corners,inner sep=6pt},
+  >=Stealth]
+  % WSN
+  \node[box] (s1) at (0,1.6) {αισθητήρες\\MQTT-SN client (C)};
+  \node[box] (br) at (0,0) {border router\\(mote 1)};
+  \node[box] (tun) at (0,-1.6) {\code{tunslip6} \ensuremath{\to} \code{tun0}\\ \code{fd00::1}};
+  \draw[<->] (s1) -- node[right,font=\scriptsize]{RPL / 6LoWPAN} (br);
+  \draw[<->] (br) -- node[right,font=\scriptsize]{SLIP} (tun);
+  \node[grp,fit=(s1)(br)(tun),label={[font=\small\bfseries]above:Container \code{cooja} (\code{fd01::2})}] (cg) {};
+  % Fog
+  \node[box] (fa) at (5,0.6) {\code{fog-a} \code{::10}\\broker + agent};
+  \node[box] (fb) at (10,0.6) {\code{fog-b} \code{::11}\\broker + agent};
+  \node[box] (ct) at (7.5,2.4) {controller \code{::20}};
+  \node[box] (sb) at (7.5,-1.4) {subscriber («cloud») \code{::30}};
+  \node[grp,fit=(fa)(fb)(ct)(sb),label={[font=\small\bfseries]above:Docker network \code{wsnfog} (\code{fd01::/64})}] (dg) {};
+  \draw[<->] (tun.east) -- node[below right,font=\scriptsize]{UDP 1884} (fa.west);
+  \draw[<->,thick,blue!70!black] (fa) -- node[above,font=\scriptsize]{TCP 7000}node[below,font=\scriptsize]{migration} (fb);
+  \draw[->,gray] (ct) -- node[above left,font=\scriptsize]{HTTP 8000} (fa);
+  \draw[->,gray] (ct) -- (fb);
+  \draw[->] (fa) -- node[below left,font=\scriptsize]{UDP 1885} (sb);
+  \draw[->] (fb) -- (sb);
+\end{tikzpicture}
+\caption{Αρχιτεκτονική. Το WSN (\code{fd00::/64}) προσομοιώνεται στην Cooja μέσα σε container που κάνει
+και router προς το Docker network. Κάθε κόμβος Fog τρέχει broker και agent.}
+\label{fig:arch}
+\end{figure}
+
+Όλο το σύστημα σηκώνεται με ένα \code{docker compose up} (Σχήμα~\ref{fig:arch}). Τα containers είναι:
+\begin{itemize}
+  \item \textbf{cooja}: η προσομοίωση, το \code{tunslip6} και δρομολόγηση \code{fd00::/64} \ensuremath{\leftrightarrow} \code{fd01::/64} (\#D1, \#D2).
+  \item \textbf{fog-a, fog-b} (προαιρετικά \textbf{fog-c}): broker MQTT-SN (UDP 1884), κανάλι migration (TCP 7000)
+        και agent με \code{/metrics}, \code{/migrate}, \code{/redirect} (HTTP 8000). Όριο CPU 1 core.
+  \item \textbf{controller}: διαβάζει τα metrics κάθε 1\,s και αποφασίζει.
+  \item \textbf{subscriber}: ο τελικός καταναλωτής· κάθε PUBLISH προωθείται εκεί ως JSON πάνω σε UDP (\#D7),
+        και από εδώ μετράμε PDR και κενά.
+\end{itemize}
+
+Οι αισθητήρες ξεκινούν όλοι στο \code{fog-a}. Κάθε αισθητήρας δημοσιεύει κάθε 10\,s ένα payload 12 bytes
+(node id, αύξων αριθμός, χρονοσφραγίδα, τιμή) σε topic \code{wsn/<id>/data}, με QoS~1 εκτός αν σημειώνεται.
+
+% =====================================================================
+\section{Σχεδιασμός}
+
+\subsection{Κατάσταση του broker}
+Η κατάσταση είναι ένα JSON αντικείμενο με αύξοντα αριθμό έκδοσης (\code{version}), τον καθολικό πίνακα
+όνομα \ensuremath{\to} Topic ID, και ανά client: διεύθυνση και θύρα, keep-alive, κατάσταση (ACTIVE, LOST, MIGRATING, MIGRATED),
+τα Topic IDs του, τα τελευταία 16 MsgIds (για ανίχνευση διπλοτύπων QoS~1) και μετρητές. Κάθε αλλαγή αυξάνει
+το \code{version}· έτσι η πηγή ξέρει τι έχει αλλάξει από τον προηγούμενο γύρο. Τα \code{export} και
+\code{import} ελέγχονται με round-trip test.
+
+\subsection{Πρωτόκολλο migration}
+Η πηγή ανοίγει σύνδεση TCP με τον προορισμό και ανταλλάσσουν μηνύματα JSON με πρόθεμα μήκους
+(Σχήμα~\ref{fig:seq}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Stealth,font=\small]
+  \def\L{0} \def\R{7.5}
+  \node[draw,rounded corners,fill=white] at (\L,0.5) {πηγή (A)};
+  \node[draw,rounded corners,fill=white] at (\R,0.5) {προορισμός (B)};
+  \draw[gray] (\L,0.1) -- (\L,-9.0);
+  \draw[gray] (\R,0.1) -- (\R,-9.0);
+  \newcommand{\msgR}[3]{\draw[->] (\L,#1) -- node[above,font=\scriptsize]{#2} (\R,#1-0.25); \node[right,font=\scriptsize,text=gray!70!black] at (\R+0.1,#1-0.25){#3};}
+  \newcommand{\msgL}[2]{\draw[->] (\R,#1) -- node[above,font=\scriptsize]{#2} (\L,#1-0.25);}
+  \msgR{-0.3}{PREPARE \{clients\}}{έλεγχος: busy / client\_exists}
+  \msgL{-0.9}{PREPARE\_ACK \{ok\}}
+  \msgR{-1.5}{SNAPSHOT \{v0, state\}}{shadow (ανενεργή)}
+  \msgL{-2.1}{ACK \{v0\}}
+  \msgR{-2.7}{DELTA \{v0\ensuremath{\to}v1, ops\}}{pre-copy: έως 5 γύροι,}
+  \node[right,font=\scriptsize,text=gray!70!black] at (\R+0.1,-3.3){μέχρι \ensuremath{\leq} 20 ops};
+  \msgL{-3.3}{ACK \{v1\}}
+  \fill[blue!10] (\L-0.15,-3.9) rectangle (\L+0.15,-5.7);
+  \node[left,font=\scriptsize,text=blue!60!black,align=right] at (\L-0.2,-4.8){FREEZE:\\τα datagrams\\των clients\\σε buffer};
+  \msgR{-3.9}{FREEZE}{}
+  \msgR{-4.5}{DELTA (τελικό)}{}
+  \msgL{-5.1}{ACK \{vf\}}
+  \msgR{-5.8}{ACTIVATE}{merge κατάστασης,}
+  \node[right,font=\scriptsize,text=gray!70!black] at (\R+0.1,-6.5){unicast GWINFO σε κάθε client};
+  \msgL{-6.5}{ACTIVATE\_ACK}
+  \msgR{-7.2}{FORWARD (buffer + ό,τι φτάνει ακόμα)}{επεξεργασία, απάντηση απευθείας}
+  \node[font=\scriptsize,text=gray!70!black] at (\R/2,-7.95){… έως 15\,s ησυχία ή $T_{fwd}=2\times$keep-alive …};
+  \msgR{-8.4}{RELEASE}{}
+\end{tikzpicture}
+\caption{Ροή μηνυμάτων του live migration (SPEC §5). Ως \emph{downtime} μετράμε το διάστημα FREEZE \ensuremath{\to} ACTIVATE\_ACK.}
+\label{fig:seq}
+\end{figure}
+
+Βασικές επιλογές (\#D17, \#D19):
+\begin{itemize}
+  \item \textbf{Pre-copy με DELTA ανά client:} κάθε op αντικαθιστά ολόκληρη τη session ενός client που άλλαξε.
+        Είναι απλούστερο από diff πεδίων και, αφού μια session είναι μερικές εκατοντάδες bytes, φθηνό.
+  \item \textbf{Freeze ανά client, όχι όλου του broker:} τα datagrams μόνο των clients που μεταφέρονται μπαίνουν σε
+        buffer με τη σειρά άφιξης· οι υπόλοιποι εξυπηρετούνται κανονικά.
+  \item \textbf{Merge στον προορισμό:} οι clients προστίθενται στη δική του κατάσταση. Κρατούν τα Topic IDs τους·
+        το \code{next\_topic\_id} γίνεται το μέγιστο των δύο ώστε να μη δοθεί ξανά ID που ήδη χρησιμοποιείται.
+  \item \textbf{FORWARD:} ό,τι φτάνει στην πηγή μετά το ACTIVATE προωθείται στον προορισμό, που απαντά απευθείας στον
+        αισθητήρα. Τελειώνει όταν για 15\,s δεν έχει έρθει τίποτα από migrated client (όλοι άλλαξαν broker).
+  \item \textbf{Rollback:} οποιοδήποτε σφάλμα πριν από το ACTIVATE\_ACK (timeout 3\,s, άρνηση, κομμένη σύνδεση)
+        οδηγεί σε ABORT· η πηγή κάνει unfreeze και επεξεργάζεται το buffer με τη σειρά. Μετά το ACTIVATE\_ACK
+        δεν υπάρχει επιστροφή· ένα πρόβλημα λύνεται με νέο migration.
+\end{itemize}
+
+\subsection{Ανακατεύθυνση των αισθητήρων}
+Το MQTT-SN δεν ορίζει μηχανισμό ανακατεύθυνσης. Χρησιμοποιούμε το GWINFO με μια επέκταση: ο νέος broker στέλνει
+\emph{unicast} GWINFO με πεδίο GwAdd 16 bytes, τη δική του IPv6 διεύθυνση (\#D3). Για να μην πλημμυρίσει το WSN,
+τα GWINFO απέχουν 50\,ms μεταξύ διαφορετικών clients και επαναλαμβάνονται κάθε 2\,s, έως 5 φορές, μέχρι να
+φτάσει το πρώτο μήνυμα του client στον νέο broker (\#D11).
+
+Ο αισθητήρας δέχεται GWINFO μόνο από γνωστό broker (λίστα \code{KNOWN\_BROKERS}). Στη λειτουργία migration απλώς
+αλλάζει διεύθυνση broker και ξαναστέλνει στον νέο ό,τι PUBLISH QoS~1 εκκρεμεί, με DUP=1· \textbf{δεν} στέλνει
+CONNECT ούτε REGISTER. Ανεξάρτητα από αυτό, ο client έχει failover: αν ένα exchange μείνει χωρίς καμία απάντηση
+μετά από 3 προσπάθειες, πηγαίνει στον επόμενο broker της λίστας.
+
+\subsection{Controller}
+Ο controller δειγματοληπτεί το \code{/metrics} κάθε κόμβου κάθε 1\,s. Μετρική φόρτου είναι η χρήση CPU του
+container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι κανόνες (\#D23):
+\begin{itemize}
+  \item \textbf{Υπερφόρτωση:} φόρτος $> \mathrm{HIGH}=70\%$ για 3 συνεχόμενα δείγματα \emph{ή} μέσος όρος των τελευταίων
+        10 δειγμάτων $>$ HIGH. Ο δεύτερος κανόνας χρειάζεται επειδή οι αισθητήρες στέλνουν σε ριπές και το δείγμα του 1\,s
+        πηγαίνει από 0 σε 100.
+  \item \textbf{Προορισμός:} ο κόμβος με τον μικρότερο μέσο φόρτο, μόνο αν είναι $< \mathrm{LOW}=40\%$.
+  \item \textbf{Έλεγχος κέρδους:} αν ο φόρτος οφείλεται στους ίδιους τους clients, η μεταφορά τον παίρνει μαζί.
+        Αν \emph{φόρτος προορισμού + busy\% πηγής} $\geq$ HIGH, η μεταφορά δεν γίνεται (\code{no\_gain}).
+  \item \textbf{Cooldown} 30\,s μετά από κάθε απόφαση, με μηδενισμό των παραθύρων.
+\end{itemize}
+
+\subsection{Συστήματα σύγκρισης}
+\begin{description}[font=\bfseries]
+  \item[B0 (static):] ο controller μόνο καταγράφει· οι αισθητήρες μένουν στον υπερφορτωμένο broker.
+  \item[B1 (reconnect):] ο controller στέλνει \code{/redirect}· ο broker στέλνει GWINFO χωρίς μεταφορά κατάστασης και
+        ο αισθητήρας κάνει πλήρες CONNECT + REGISTER στον νέο broker, μετά από τυχαία αναμονή 0--5\,s (\#D22, \#D25).
+        Το εκκρεμές PUBLISH χάνεται.
+  \item[P (live migration):] το σύστημα που προτείνουμε.
+\end{description}
+Το jitter του B1 προστέθηκε μετά από πιλοτικό run: χωρίς αυτό, 43 από 50 αισθητήρες έστελναν CONNECT μέσα σε
+3\,s, τα CONNACK χάνονταν στο mesh και ακολουθούσε κύκλος failover (118 failovers, PDR 87.7\%). Χωρίς jitter η
+σύγκριση θα ήταν άδικη για το B1.
+
+% =====================================================================
+\section{Υλοποίηση}
+
+\begin{itemize}
+  \item \textbf{Αισθητήρας} (\code{wsn/sensor/}, C, Contiki-NG): δικός μας MQTT-SN client με protothreads,
+        \code{simple-udp}, χωρίς δυναμική μνήμη. Στον Z1 καταλαμβάνει 49.9\,KB flash από 92\,KB και 6.7\,KB RAM από 8\,KB·
+        η μέγιστη μετρημένη στοίβα ήταν 532 bytes.
+  \item \textbf{Broker και agent} (\code{fog/}, Python 3.12, asyncio): δικός μας codec MQTT-SN, broker, κανάλι migration
+        και HTTP agent στο ίδιο event loop.
+  \item \textbf{Controller, loadgen, subscriber, analysis}: Python. Ο loadgen προκαλεί φόρτο CPU (stress) ή
+        δημιουργεί ψευδο-clients για να μεγαλώσει η κατάσταση.
+  \item \textbf{Πειράματα}: κάθε run περιγράφεται από ένα αρχείο σεναρίου· ο runner σηκώνει το stack, περιμένει να
+        συνδεθούν όλοι οι αισθητήρες, εφαρμόζει τις φάσεις φόρτου, μαζεύει τα logs και κατεβάζει το stack (\#D18).
+  \item \textbf{Tests}: 294 tests (pytest) για codec, broker, migration, controller και parser.
+\end{itemize}
+
+\subsection{Προβλήματα που λύθηκαν}
+Κατά την υλοποίηση βρέθηκαν προβλήματα που θα αλλοίωναν τις μετρήσεις αν δεν είχαν λυθεί:
+\begin{itemize}
+  \item \textbf{Πακέτα που χάνονταν στον border router} (\#D12). Δύο πακέτα που έφταναν κολλητά μέσω SLIP συγκρούονταν
+        στον buffer του border router: το ένα χανόταν, το άλλο παραδιδόταν δύο φορές. Λύση: pacing στο \code{tun0}
+        (το πολύ 1 πακέτο ανά 20\,ms προς το WSN, με \code{tc netem}). Κόστος: μέσο RTT 115 \ensuremath{\to} 135\,ms σε 5 κόμβους.
+  \item \textbf{Crash της Cooja με 50 κόμβους} (\#D16). Στο Contiki-NG ο σειριακός buffer του mote ήταν 2\,KB, ενώ η Java
+        πλευρά της Cooja γράφει έως 16\,KB. Με πολλή κίνηση γραφόταν έξω από τον πίνακα (SIGSEGV). Λύση: τοπικό
+        αντίγραφο του \code{rs232.c} μόνο για τον border router με buffer 16\,KB.
+  \item \textbf{ACK timeout στον Z1} (\#D26). Ο Z1 περιμένει ACK μόλις 0.4\,ms, ενώ ο border router (Cooja mote)
+        απαντά πιο αργά, οπότε κανένας Z1 δεν έμπαινε στο δέντρο RPL. Λύση: αναμονή ACK 2\,ms μόνο για z1.
+  \item \textbf{Υπερφορτωμένος broker που φαινόταν νεκρός} (\#D24). Το τεχνητό κόστος επεξεργασίας μπλόκαρε το event loop
+        και το \code{/metrics} δεν απαντούσε. Λύση: το κόστος τρέχει σε thread.
+\end{itemize}
+
+% =====================================================================
+\section{Μεθοδολογία πειραμάτων}
+
+\paragraph{Σενάριο.} Τυχαία συνδεδεμένη τοπολογία με σταθερό seed, ίδια για όλα τα συστήματα, με 10, 25 ή 50
+αισθητήρες. Κάθε run έχει τρεις φάσεις: P0 60\,s κανονική λειτουργία, P1 180\,s με CPU stress 0.85 core στο
+\code{fog-a}, P2 60\,s μετά το stress. Ο controller (B1 ή P) αντιδρά στο P1.
+
+\paragraph{Πειράματα.}
+\begin{center}
+\begin{tabular}{@{}lllr@{}}
+\toprule
+Πείραμα & Τι αλλάζει & Σταθερά & Runs \\
+\midrule
+Κύριος πίνακας & B0 / B1 / P × 10 / 25 / 50 κόμβοι & interval 10\,s & 27 \\
+Sweep 1 & publish interval 2 / 10 / 30\,s, B1 και P & 25 αισθητήρες & 18 \\
+Sweep 2 & 0 / 10 / 100 / 500 ψευδο-clients & 25 αισθητήρες & 3 (12 mig.) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Όλα τα πειράματα έγιναν δύο φορές: με Cooja motes και με Z1, με τα ίδια σενάρια και τον ίδιο κώδικα.
+Κάθε σημείο είναι μέσος όρος 3 επαναλήψεων με διάστημα εμπιστοσύνης 95\% (κατανομή t).
+
+\paragraph{Μετρικές} (από τα logs, \#D20):
+\begin{itemize}
+  \item \textbf{PDR}: μοναδικά (κόμβος, αύξων αριθμός) στον subscriber προς PUBLISH που έστειλαν οι αισθητήρες.
+  \item \textbf{Κενό στον subscriber}: ανά αισθητήρα, ο χρόνος από την τελευταία παραλαβή πριν από τη μετακίνηση
+        μέχρι την πρώτη μετά· κρατάμε το μέγιστο. Χωρίς επίδραση ισούται με το publish interval.
+  \item \textbf{Απώλειες γύρω από τη μετακίνηση}: PUBLISH χωρίς PUBACK σε παράθυρο ±10\,s.
+  \item \textbf{Failovers}: πόσες φορές αισθητήρας εγκατέλειψε broker που δεν απαντούσε.
+  \item \textbf{Χρόνος TX}: μέσος χρόνος εκπομπής ανά αισθητήρα από το Energest, ως δείκτης ενέργειας.
+  \item \textbf{Downtime / pre-copy / handover / μέγεθος snapshot}: από τα logs του agent.
+\end{itemize}
+
+% =====================================================================
+\section{Αποτελέσματα}
+Παρουσιάζουμε ως κύρια τα αποτελέσματα στους Z1, που είναι πιο ρεαλιστικοί κόμβοι (πραγματικοί χρόνοι CPU και
+ράδιο). Η σύγκριση με τα Cooja motes είναι στην Ενότητα~\ref{sec:platforms}.
+
+\subsection{Κύριος πίνακας}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/main_pdr.png}\caption{PDR}\end{subfigure}
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/main_gap.png}\caption{Μέγιστο κενό στον subscriber}\end{subfigure}
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/main_failovers.png}\caption{Failovers}\end{subfigure}
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/main_energy.png}\caption{Μέσος χρόνος TX ανά αισθητήρα}\end{subfigure}
+\caption{Κύριος πίνακας στους Z1 (mean ± 95\% CI, 3 επαναλήψεις).}
+\label{fig:main}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Σύστημα & $n$ & PDR (\%) & Κενό (s) & Failovers & TX (ms) \\
+\midrule
+B0 & 10 / 25 / 50 & 100 / 100 / 100 & -- & 0 & 122 / 160 / 228 \\
+\addlinespace
+B1 & 10 & 99.89 \pmm{} 0.49 & 13.37 \pmm{} 0.81 & 0 & 134 \\
+B1 & 25 & 99.73 \pmm{} 0.67 & 14.56 \pmm{} 1.91 & 0 & 183 \\
+B1 & 50 & 98.86 \pmm{} 0.92 & 26.26 \pmm{} 9.47 & 6.0 \pmm{} 9.9 & 299 \\
+\addlinespace
+P & 10 & 100 & 10.25 \pmm{} 0.05 & 0 & 126 \\
+P & 25 & 100 & 10.34 \pmm{} 0.21 & 0 & 167 \\
+P & 50 & 100 & 11.04 \pmm{} 2.46 & 0 & 241 \\
+\bottomrule
+\end{tabular}
+\caption{Κύριος πίνακας, Z1. Το publish interval είναι 10\,s, άρα κενό 10\,s σημαίνει ότι δεν χάθηκε καμία δημοσίευση.}
+\label{tab:main}
+\end{table}
+
+Παρατηρήσεις:
+\begin{itemize}
+  \item \textbf{Το P δεν χάνει κανένα μήνυμα} σε κανένα μέγεθος, και το κενό στον subscriber μένει πρακτικά ίσο με ένα
+        publish interval: ο αισθητήρας δεν καταλαβαίνει τη μετακίνηση.
+  \item \textbf{Το B1 χάνει μηνύματα και το κόστος μεγαλώνει με το δίκτυο}: με 50 κόμβους το κενό φτάνει τα 26\,s
+        (2.6 publish intervals) και εμφανίζονται failovers, επειδή οι ταυτόχρονες επανασυνδέσεις φορτώνουν το mesh.
+  \item \textbf{Το B0 έχει PDR 100\%}: το CPU stress του σεναρίου δεν αρκεί για να ρίξει τον broker, αφού ο φόρτος των
+        αισθητήρων είναι μικρός. Το B0 χρησιμεύει εδώ ως κάτω όριο κόστους (καμία μετακίνηση). Σε πραγματικό
+        κορεσμό το B0 θα έχανε μηνύματα· αυτό δεν το μετρήσαμε στον κύριο πίνακα.
+  \item \textbf{Ενέργεια}: σε σχέση με το B0, στους 50 κόμβους το P κοστίζει +6\% χρόνο TX, ενώ το B1 +31\%.
+\end{itemize}
+
+\subsection{Sweep 1: διάστημα δημοσίευσης}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/s1_gap.png}\caption{Μέγιστο κενό}\end{subfigure}
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/s1_loss.png}\caption{Απώλειες γύρω από τη μετακίνηση}\end{subfigure}
+\caption{Sweep 1, Z1, 25 αισθητήρες.}
+\label{fig:s1}
+\end{figure}
+
+Στο P το κενό ακολουθεί το publish interval (4.1 / 10.3 / 30.4\,s για 2 / 10 / 30\,s) χωρίς καμία απώλεια. Στο B1
+συμβαίνει το αντίθετο από ό,τι θα ήθελε κανείς: όσο πιο συχνά στέλνει ο αισθητήρας, τόσο περισσότερα χάνει
+(10.3 μηνύματα στα 2\,s), γιατί κατά τη διάρκεια της επανασύνδεσης (έως 5\,s jitter + CONNECT + REGISTER)
+προλαβαίνουν να παραχθούν και να χαθούν περισσότερες μετρήσεις. Με αραιές δημοσιεύσεις (30\,s) η επανασύνδεση
+χωράει ανάμεσά τους και οι απώλειες σχεδόν μηδενίζονται.
+
+\subsection{Sweep 2: μέγεθος κατάστασης}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/s2_times.png}\caption{Χρόνοι migration}\end{subfigure}
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{z1/s2_snapshot.png}\caption{Μέγεθος snapshot}\end{subfigure}
+\caption{Sweep 2, Z1: 25 αισθητήρες + 0 / 10 / 100 / 500 ψευδο-clients.}
+\label{fig:s2}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Clients & Pre-copy (ms) & Downtime (ms) & Handover (ms) & Snapshot (KB) \\
+\midrule
+25  & 2.3  & 1.0  & 3.3  & 5.7 \\
+35  & 2.0  & 1.3  & 3.3  & 8.0 \\
+125 & 3.3  & 3.3  & 6.7  & 27.4 \\
+525 & 12.3 & 13.0 & 25.3 & 114.8 \\
+\bottomrule
+\end{tabular}
+\caption{Sweep 2, Z1 (μέσοι όροι 3 migrations ανά σημείο).}
+\label{tab:s2}
+\end{table}
+
+Το μέγεθος του snapshot αυξάνεται γραμμικά (\ensuremath{\approx} 220 bytes ανά client) και το ίδιο, περίπου, οι χρόνοι. Ακόμα και με
+525 clients το downtime είναι 13\,ms, τάξεις μεγέθους κάτω από το publish interval. Το downtime εδώ είναι
+συγκρίσιμο με το pre-copy, επειδή οι ψευδο-clients στέλνουν PINGREQ συνεχώς και το τελικό DELTA περιέχει σχεδόν
+όλους τους· σε μια κατάσταση που αλλάζει λιγότερο, το τελικό DELTA θα ήταν μικρότερο.
+
+\subsection{Ειδικές περιπτώσεις}
+Εκτός από τους πίνακες, ελέγξαμε με μεμονωμένα runs:
+\begin{itemize}
+  \item \textbf{Ping-pong} (\#D23): με φόρτο που προκαλούν οι ίδιοι οι clients, χωρίς έλεγχο κέρδους έγιναν 11 migrations
+        σε 5 λεπτά (οι clients πηγαινοέρχονταν)· με έλεγχο κέρδους καμία, με PDR 100\% και στις δύο περιπτώσεις.
+  \item \textbf{Τρίτος κόμβος}: με \code{fog-b} φορτωμένο στο 30\% και \code{fog-c} ελεύθερο, ο controller διάλεξε σωστά
+        το \code{fog-c}.
+  \item \textbf{Αποτυχίες κατά το migration}: ο προορισμός «πεθαίνει» πριν από το ACTIVATE\_ACK (αναμένεται rollback, οι
+        clients μένουν στην πηγή) ή κατά το FORWARD (χωρίς rollback· οι αισθητήρες καταλήγουν με failover σε ζωντανό
+        broker). \textcolor{red}{[TODO: αριθμοί από τα runs της 30/11]}
+  \item \textbf{QoS~0}: migration με 10 Z1 και QoS~0, PDR 100\%, downtime 0\,ms, κανένα διπλότυπο.
+\end{itemize}
+
+\subsection{Cooja motes και Z1}
+\label{sec:platforms}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{PDR (\%)} & \multicolumn{2}{c}{Κενό (s)} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Σύστημα & $n$ & Cooja & Z1 & Cooja & Z1 \\
+\midrule
+B1 & 10 & 100 & 99.89 & 12.95 & 13.37 \\
+B1 & 25 & 99.91 & 99.73 & 14.54 & 14.56 \\
+B1 & 50 & 94.50 \pmm{} 18.0 & 98.86 \pmm{} 0.92 & 30.08 & 26.26 \\
+P & 10 & 100 & 100 & 10.18 & 10.25 \\
+P & 25 & 100 & 100 & 10.22 & 10.34 \\
+P & 50 & 99.98 & 100 & 11.10 & 11.04 \\
+\bottomrule
+\end{tabular}
+\caption{Σύγκριση πλατφορμών (κύριος πίνακας). Τα πλήρη στοιχεία στο \code{docs/z1\_vs\_cooja.md}.}
+\label{tab:platforms}
+\end{table}
+
+Τα συμπεράσματα είναι ίδια στις δύο πλατφόρμες. Η πλευρά Fog δεν εξαρτάται από την πλατφόρμα: οι χρόνοι και τα
+μεγέθη του Sweep~2 συμπίπτουν μέσα στα διαστήματα εμπιστοσύνης. Η μεγάλη διασπορά του B1 με 50 Cooja motes οφείλεται
+σε μία επανάληψη που κατέρρευσε (109 failovers, PDR 86.15\%)· στους Z1 καμία επανάληψη δεν κατέρρευσε. Ο χρόνος TX
+δεν συγκρίνεται σε απόλυτες τιμές, γιατί στα Cooja motes δεν είναι ο πραγματικός χρόνος του ράδιο· η σειρά
+B0 $<$ P $<$ B1 είναι όμως ίδια.
+
+% =====================================================================
+\section{Συζήτηση και περιορισμοί}
+\begin{itemize}
+  \item \textbf{Ενέργεια.} Η εκφώνηση αναφέρει «δραστική μείωση» της ενεργειακής επιβάρυνσης. Στις μετρήσεις μας το
+        κέρδος του P έναντι του B1 είναι μέτριο (\ensuremath{\approx} 20\% λιγότερος χρόνος TX στους 50 κόμβους), γιατί γίνεται μόνο μία
+        μετακίνηση ανά run. Το κέρδος μεγαλώνει με τη συχνότητα των μετακινήσεων και το μέγεθος του δικτύου.
+        Επιπλέον, το ράδιο ακούει συνεχώς (CSMA χωρίς duty cycling), οπότε ο χρόνος RX κυριαρχεί και δεν διαφέρει
+        μεταξύ συστημάτων.
+  \item \textbf{Scope του MQTT-SN.} Υλοποιήσαμε μόνο τη δημοσίευση από αισθητήρες (QoS 0/1). SUBSCRIBE, QoS~2, will
+        και sleeping clients είναι εκτός scope· η κατάσταση που μεταφέρεται δεν περιέχει subscriptions.
+  \item \textbf{Ένα WSN, ένας border router.} Όλοι οι brokers είναι προσβάσιμοι από τον ίδιο border router· η ανακατεύθυνση
+        δεν αλλάζει δρομολόγηση μέσα στο WSN, μόνο τη διεύθυνση προορισμού του client.
+  \item \textbf{Ασφάλεια.} Το GWINFO γίνεται δεκτό μόνο από γνωστούς brokers, αλλά χωρίς αυθεντικοποίηση· ένας κακόβουλος
+        κόμβος με πλαστή διεύθυνση θα μπορούσε να ανακατευθύνει αισθητήρες.
+  \item \textbf{Προσομοίωση.} Τα αποτελέσματα είναι από προσομοίωση/εξομοίωση· ο border router είναι Cooja mote και το
+        pacing του \code{tun0} είναι παράκαμψη ενός προβλήματος του SLIP.
+  \item \textbf{Φόρτος.} Ο φόρτος είναι τεχνητός (CPU stress)· σε αυτό το σενάριο το B0 δεν χάνει μηνύματα.
+\end{itemize}
+
+% =====================================================================
+\section{Συμπεράσματα και μελλοντική εργασία}
+Δείξαμε ότι η κατάσταση ενός MQTT-SN broker μπορεί να μεταφερθεί ανάμεσα σε κόμβους Fog χωρίς απώλειες και με
+downtime λίγων ms, και ότι οι αισθητήρες μπορούν να συνεχίσουν στον νέο broker με ένα μόνο unicast GWINFO, χωρίς
+επανασύνδεση. Σε σύγκριση με το reconnect, το live migration δίνει μηδενικές απώλειες, μικρότερο κενό στη ροή
+δεδομένων και λιγότερη εκπομπή, και τα πλεονεκτήματα μεγαλώνουν με το μέγεθος του δικτύου και τη συχνότητα
+δημοσίευσης. Τα συμπεράσματα επιβεβαιώθηκαν σε δύο πλατφόρμες αισθητήρων.
+
+Μελλοντικά:
+\begin{itemize}
+  \item μερικό migration (μόνο όσοι clients χρειάζεται για να πέσει ο φόρτος κάτω από το HIGH)·
+  \item subscriptions και QoS~2 στην κατάσταση·
+  \item αυθεντικοποίηση του GWINFO·
+  \item duty-cycled MAC (π.χ. TSCH) για ρεαλιστική μέτρηση ενέργειας·
+  \item εκτέλεση σε πραγματικό hardware.
+\end{itemize}
+
+% =====================================================================
+\begin{thebibliography}{9}
+\bibitem{mqttsn} A. Stanford-Clark, H. L. Truong, \emph{MQTT For Sensor Networks (MQTT-SN) Protocol Specification}, v1.2, IBM, 2013.
+\bibitem{bonomi} F. Bonomi, R. Milito, J. Zhu, S. Addepalli, «Fog Computing and Its Role in the Internet of Things», \emph{MCC Workshop, ACM SIGCOMM}, 2012.
+\bibitem{contiki} G. Oikonomou, S. Duquennoy, A. Elsts, J. Eriksson, Y. Tanaka, N. Tsiftes, «The Contiki-NG open source operating system for next generation IoT devices», \emph{SoftwareX}, vol. 18, 2022.
+\bibitem{cooja} F. Österlind, A. Dunkels, J. Eriksson, N. Finne, T. Voigt, «Cross-Level Sensor Network Simulation with COOJA», \emph{IEEE LCN}, 2006.
+\bibitem{mspsim} J. Eriksson, F. Österlind, N. Finne, et al., «COOJA/MSPSim: Interoperability Testing for Wireless Sensor Networks», \emph{SIMUTools}, 2009.
+\bibitem{rfc6550} T. Winter et al., \emph{RPL: IPv6 Routing Protocol for Low-Power and Lossy Networks}, RFC 6550, IETF, 2012.
+\bibitem{rfc6282} J. Hui, P. Thubert, \emph{Compression Format for IPv6 Datagrams over IEEE 802.15.4-Based Networks}, RFC 6282, IETF, 2011.
+\bibitem{clark} C. Clark, K. Fraser, S. Hand, et al., «Live Migration of Virtual Machines», \emph{USENIX NSDI}, 2005.
+\end{thebibliography}
+
+\end{document}
