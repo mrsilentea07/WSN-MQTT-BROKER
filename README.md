@@ -2,7 +2,7 @@
 
 A wireless sensor network sends its data over **MQTT-SN** to a broker on a **fog node**.
 When that node gets overloaded, a controller **moves the broker's state live** to another
-fog node: the client sessions, the subscriptions and the topic IDs. The sensors switch over without
+fog node: the client sessions, the topic IDs and the QoS 1 messages still in flight. The sensors switch over without
 reconnecting and without losing messages.
 
 *Technical report (in Greek): [`docs/report/report.pdf`](docs/report/report.pdf).*

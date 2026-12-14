@@ -1,4 +1,4 @@
-# SPEC v1: MQTT-SN Broker Migration σε Fog (Θέμα 2)
+# SPEC v1: MQTT-SN Broker Migration σε Fog
 
 > **Πηγή αλήθειας του project.** Ό,τι γράφεται εδώ υπερισχύει του κώδικα. Κάθε αλλαγή
 > καταγράφεται στο `docs/DECISIONS.md`.

@@ -1,8 +1,7 @@
 # Οδηγίες για LLM: WSN-MQTT-BROKER
 
-Project: Δίκτυα ΙΙ 2026-27, Θέμα 2. Live migration κατάστασης MQTT-SN broker και load balancing
+Project: live migration κατάστασης MQTT-SN broker και load balancing
 ανάμεσα σε Fog Nodes (Docker), με WSN προσομοιωμένο στο Cooja (Contiki-NG).
-Προθεσμία: 31/1/2027 (αναφορά + προφορική 15–30 λεπτά).
 
 ## Πριν από οτιδήποτε
 1. Διάβασε το `docs/SPEC.md`. Είναι η **πηγή αλήθειας** για διευθύνσεις, μορφή μηνυμάτων,
