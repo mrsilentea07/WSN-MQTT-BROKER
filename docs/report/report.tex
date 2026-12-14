@@ -228,7 +228,7 @@ clients.
 CONNECT ούτε REGISTER. Ανεξάρτητα από αυτό, ο client έχει failover: αν ένα exchange μείνει χωρίς καμία απάντηση
 μετά από 3 προσπάθειες, πηγαίνει στον επόμενο broker της λίστας.
 
-\subsection{Controller}
+\subsection{Controller}\label{sec:controller}
 Ο controller δειγματοληπτεί το \code{/metrics} κάθε κόμβου κάθε 1\,s. Μετρική φόρτου είναι η χρήση CPU του
 container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι κανόνες (\#D23):
 \begin{itemize}
@@ -262,8 +262,9 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
         η μέγιστη μετρημένη στοίβα ήταν 532 bytes.
   \item \textbf{Broker και agent} (\code{fog/}, Python 3.12, asyncio): δικός μας codec MQTT-SN, broker, κανάλι migration
         και HTTP agent στο ίδιο event loop.
-  \item \textbf{Controller, loadgen, subscriber, analysis}: Python. Ο loadgen προκαλεί φόρτο CPU (stress) ή
-        δημιουργεί ψευδο-clients για να μεγαλώσει η κατάσταση.
+  \item \textbf{Controller, loadgen, subscriber, analysis}: Python. Ο loadgen προκαλεί φόρτο CPU (\code{stress.py}, μέσα
+        στο container του fog κόμβου) ή δημιουργεί ψευδο-clients για να μεγαλώσει η κατάσταση (\code{stateload.py}).
+        Λεπτομέρειες στην Ενότητα~\ref{sec:method}.
   \item \textbf{Πειράματα}: κάθε run περιγράφεται από ένα αρχείο σεναρίου· ο runner σηκώνει το stack, περιμένει να
         συνδεθούν όλοι οι αισθητήρες, εφαρμόζει τις φάσεις φόρτου, μαζεύει τα logs και κατεβάζει το stack (\#D18).
   \item \textbf{Tests}: 294 tests (pytest) για codec, broker, migration, controller και parser.
@@ -280,16 +281,85 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
         αντίγραφο του \code{rs232.c} μόνο για τον border router με buffer 16\,KB.
   \item \textbf{ACK timeout στον Z1} (\#D26). Ο Z1 περιμένει ACK μόλις 0.4\,ms, ενώ ο border router (Cooja mote)
         απαντά πιο αργά, οπότε κανένας Z1 δεν έμπαινε στο δέντρο RPL. Λύση: αναμονή ACK 2\,ms μόνο για z1.
-  \item \textbf{Υπερφορτωμένος broker που φαινόταν νεκρός} (\#D24). Το τεχνητό κόστος επεξεργασίας μπλόκαρε το event loop
-        και το \code{/metrics} δεν απαντούσε. Λύση: το κόστος τρέχει σε thread.
+  \item \textbf{Υπερφορτωμένος broker που φαινόταν νεκρός} (\#D24). Το τεχνητό κόστος ανά μήνυμα (\code{PROC\_COST\_MS},
+        χρησιμοποιήθηκε μόνο στην ανάπτυξη και στη δοκιμή ping-pong) μπλόκαρε το event loop και το \code{/metrics} δεν
+        απαντούσε. Λύση: το κόστος τρέχει σε thread.
 \end{itemize}
 
 % =====================================================================
-\section{Μεθοδολογία πειραμάτων}
+\section{Μεθοδολογία πειραμάτων}\label{sec:method}
 
 \paragraph{Σενάριο.} Τυχαία συνδεδεμένη τοπολογία με σταθερό seed, ίδια για όλα τα συστήματα, με 10, 25 ή 50
-αισθητήρες. Κάθε run έχει τρεις φάσεις: P0 60\,s κανονική λειτουργία, P1 180\,s με CPU stress 0.85 core στο
-\code{fog-a}, P2 60\,s μετά το stress. Ο controller (B1 ή P) αντιδρά στο P1.
+αισθητήρες. Κάθε run του κύριου πίνακα και του Sweep~1 έχει τρεις φάσεις (Σχήμα~\ref{fig:phases}): P0 60\,s
+κανονική λειτουργία, P1 180\,s με τεχνητό φόρτο CPU στο \code{fog-a}, P2 60\,s χωρίς φόρτο. Ο controller
+(B1 ή P) αντιδρά στο P1· στο B0 μόνο καταγράφει την απόφαση.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=0.042cm,y=0.022cm,font=\small,>=Stealth]
+  % axes
+  \draw[->] (0,0) -- (310,0) node[right]{t (s)};
+  \draw[->] (0,0) -- (0,105) node[above]{\code{cpu\_pct} του \code{fog-a} (\%)};
+  \foreach \y in {0,40,70,100} \draw (-2,\y) -- (2,\y) node[left=3pt]{\y};
+  \foreach \x in {0,60,240,300} \draw (\x,-2) -- (\x,2) node[below=4pt]{\x};
+  % thresholds
+  \draw[dashed,red!70!black] (0,70) -- (300,70) node[right]{HIGH};
+  \draw[dashed,green!50!black] (0,40) -- (300,40) node[right]{LOW};
+  % phases
+  \fill[orange!15] (60,0) rectangle (240,100);
+  \node at (30,92) {P0};  \node at (150,92) {P1: \code{stress.py} 0.85};  \node at (270,92) {P2};
+  % load curve
+  \draw[very thick,blue!70!black] (0,1) -- (60,1) -- (60,85) -- (240,85) -- (240,1) -- (300,1);
+  % decision
+  \draw[->,thick] (64,55) node[below right,align=left,font=\scriptsize]{απόφαση μετά από\\3 δείγματα (\ensuremath{\approx}4\,s):\\migration \code{fog-a}\ensuremath{\to}\code{fog-b}} -- (64,84);
+\end{tikzpicture}
+\caption{Οι φάσεις ενός run (κύριος πίνακας, Sweep~1). Το \code{cpu\_pct} είναι από πραγματικό run σε Z1 (P, 25 κόμβοι):
+στο P0 \ensuremath{\leq}0.4\%, στο P1 85\%. Μετά τη μετακίνηση το \code{fog-a} μένει φορτωμένο, αλλά δεν έχει πια clients.}
+\label{fig:phases}
+\end{figure}
+
+\paragraph{Πώς προκαλείται ο φόρτος (\#D15).} Με 10--50 αισθητήρες που στέλνουν ένα μήνυμα κάθε 10\,s (το πολύ
+5 μηνύματα/s), ο broker είναι πρακτικά αδρανής: η CPU του \code{fog-a} μένει κάτω από 1\%. Χωρίς τεχνητό φόρτο
+ο controller δεν θα είχε ποτέ λόγο να αποφασίσει μετακίνηση. Ο φόρτος μπαίνει έτσι:
+\begin{itemize}
+  \item \textbf{Πού:} μόνο στον κόμβο Fog \code{fog-a}, που κρατά στην αρχή όλους τους αισθητήρες. Ο runner
+        (\code{experiments/m4\_ctrl.sh}) ξεκινά στην αρχή του P1 μια \emph{ξεχωριστή διεργασία} μέσα στο container:\\
+        \hspace*{1em}\code{docker exec -d fog-a python -m loadgen.stress --load 0.85 --duration 180}
+  \item \textbf{Πώς:} ο χρόνος χωρίζεται σε διαστήματα των 100\,ms. Σε κάθε διάστημα η διεργασία κάνει busy loop για
+        85\,ms και κοιμάται τα υπόλοιπα 15\,ms, άρα καταναλώνει σταθερά το 85\% ενός core. Είναι busy loop και όχι
+        \code{sleep}, ώστε να καίει πραγματικά CPU, όπως ένας πραγματικός server.
+  \item \textbf{Πώς τον βλέπει ο controller:} το container έχει όριο 1 core και ο agent υπολογίζει το \code{cpu\_pct} από
+        το \code{cpu.stat} του cgroup v2. Το cgroup μετρά \emph{όλες} τις διεργασίες του container, οπότε μετρά και το
+        stress και τον broker μαζί (Σχήμα~\ref{fig:phases}). Το \code{busy\_pct}, δηλαδή ο χρόνος που ο broker επεξεργάζεται
+        μηνύματα, μένει σχεδόν 0. Έτσι ο έλεγχος κέρδους (\S\ref{sec:controller}) προβλέπει ότι ο προορισμός θα μείνει
+        αφόρτωτος και επιτρέπει τη μετακίνηση.
+  \item \textbf{Τι γίνεται μετά:} το stress συνεχίζει στο \code{fog-a} ως το τέλος του P1. Ο \code{fog-a} μένει πάνω από HIGH,
+        αλλά δεν έχει πια clients, οπότε ο controller γράφει \code{no\_clients} και δεν ξαναμετακινεί τίποτα (δεν υπάρχει
+        ping-pong). Στους πίνακες το \code{fog-b} δεν φορτώνεται ποτέ.
+  \item \textbf{Γιατί stress και όχι κίνηση:} δοκιμάσαμε και φόρτο από κίνηση (open-loop clients με 90 μηνύματα/s,
+        \#D15). Αυτοί οι clients όμως δεν ακολουθούν το GWINFO: μια μετακίνηση όλων των clients θα τους μετέφερε στην
+        κατάσταση, αλλά θα συνέχιζαν να στέλνουν στο \code{fog-a}. Το stress είναι σταθερό και ίδιο σε κάθε επανάληψη, και
+        είναι ανεξάρτητο από τους αισθητήρες, οπότε τα συστήματα συγκρίνονται κάτω από ακριβώς τον ίδιο φόρτο.
+\end{itemize}
+
+\paragraph{Τι \emph{δεν} φορτώνεται.}
+\begin{itemize}
+  \item \textbf{Οι αισθητήρες.} Δεν έχουν κανέναν τεχνητό φόρτο, ούτε στα Cooja motes ούτε στους Z1. Τρέχουν τον ίδιο
+        κώδικα και δημοσιεύουν με τον ρυθμό του σεναρίου. Η μόνη επίδραση του φόρτου πάνω τους είναι έμμεση: η μετακίνηση
+        (P) ή η επανασύνδεση (B1) που προκαλεί.
+  \item \textbf{Cooja motes και Z1.} Τα πειράματα στους Z1 χρησιμοποιούν \emph{τα ίδια} αρχεία σεναρίων, με τις ίδιες
+        φάσεις και το ίδιο stress. Το \code{PLATFORM=z1} αλλάζει μόνο την προσομοίωση (\code{n25-s1.csc} \ensuremath{\to}
+        \code{z1-n25-s1.csc}, ίδια τοπολογία)· η πλευρά Fog δεν αλλάζει καθόλου.
+  \item \textbf{Το Sweep~2.} Δεν έχει stress και ο controller είναι σε B0. Εκεί μετράμε το κόστος της ίδιας της μεταφοράς,
+        οπότε η κατάσταση μεγαλώνει τεχνητά: K ψευδο-clients (\code{loadgen/stateload.py}, K = 0/10/100/500) συνδέονται
+        στον broker, κάνουν REGISTER ένα topic και μένουν αδρανείς (ένα PINGREQ ανά 60\,s), χωρίς να στέλνουν δεδομένα.
+        Ένα script (\code{experiments/state\_sweep.sh}) ζητά με \code{POST /migrate} μία μετακίνηση για κάθε K,
+        εναλλάξ \code{fog-a}\ensuremath{\leftrightarrow}\code{fog-b}. Οι 25 αισθητήρες μετακινούνται κάθε φορά μαζί, άρα η
+        κατάσταση έχει K + 25 clients.
+  \item \textbf{Το κόστος ανά μήνυμα} (\code{PROC\_COST\_MS}, \#D13). Ο broker μπορεί να προσθέτει τεχνητό χρόνο CPU σε
+        κάθε μήνυμα, ώστε ο φόρτος να οφείλεται στους ίδιους τους clients. Χρησιμοποιήθηκε μόνο στην ανάπτυξη και στη δοκιμή
+        ping-pong (150\,ms ανά μήνυμα, \S\ref{sec:special}). Σε όλους τους πίνακες είναι 0.
+\end{itemize}
 
 \paragraph{Πειράματα.}
 \begin{center}
@@ -416,7 +486,7 @@ Clients & Pre-copy (ms) & Downtime (ms) & Handover (ms) & Snapshot (KB) \\
 συγκρίσιμο με το pre-copy, επειδή οι ψευδο-clients στέλνουν PINGREQ συνεχώς και το τελικό DELTA περιέχει σχεδόν
 όλους τους· σε μια κατάσταση που αλλάζει λιγότερο, το τελικό DELTA θα ήταν μικρότερο.
 
-\subsection{Ειδικές περιπτώσεις}
+\subsection{Ειδικές περιπτώσεις}\label{sec:special}
 Εκτός από τους πίνακες, ελέγξαμε με μεμονωμένα runs:
 \begin{itemize}
   \item \textbf{Ping-pong} (\#D23): με φόρτο που προκαλούν οι ίδιοι οι clients, χωρίς έλεγχο κέρδους έγιναν 11 migrations
@@ -475,7 +545,11 @@ B0 $<$ P $<$ B1 είναι όμως ίδια.
         κόμβος με πλαστή διεύθυνση θα μπορούσε να ανακατευθύνει αισθητήρες.
   \item \textbf{Προσομοίωση.} Τα αποτελέσματα είναι από προσομοίωση/εξομοίωση· ο border router είναι Cooja mote και το
         pacing του \code{tun0} είναι παράκαμψη ενός προβλήματος του SLIP.
-  \item \textbf{Φόρτος.} Ο φόρτος είναι τεχνητός (CPU stress)· σε αυτό το σενάριο το B0 δεν χάνει μηνύματα.
+  \item \textbf{Φόρτος.} Ο φόρτος είναι τεχνητός: μια σταθερή διεργασία που καίει 85\% CPU στον fog κόμβο, όχι
+        πραγματική κίνηση που υπερφορτώνει τον broker. Δοκιμάζει την ανίχνευση της υπερφόρτωσης και τη μετακίνηση,
+        όχι έναν broker που καταρρέει από τα μηνύματα. Γι' αυτό το B0 δεν χάνει μηνύματα σε αυτό το σενάριο: ο broker
+        παίρνει ακόμη το 15\% του core, που αρκεί για λίγα μηνύματα/s. Ο φόρτος από τους ίδιους τους clients
+        (\code{PROC\_COST\_MS}) δοκιμάστηκε μόνο στο ping-pong· μια μέτρηση με κορεσμό από κίνηση μένει για μελλοντική δουλειά.
 \end{itemize}
 
 % =====================================================================
