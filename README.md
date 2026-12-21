@@ -5,6 +5,8 @@ When that node gets overloaded, a controller **moves the broker's state live** t
 fog node: the client sessions, the topic IDs and the QoS 1 messages still in flight. The sensors switch over without
 reconnecting and without losing messages.
 
+*Project supervised by Emmanouil Tsardoulias (AUTh, School of Electrical and Computer Engineering).*
+
 *Technical report (in Greek): [`docs/report/report.pdf`](docs/report/report.pdf).*
 *[Ελληνική τεκμηρίωση → `README.el.md`](README.el.md) · full specification in [`docs/SPEC.md`](docs/SPEC.md).*
 

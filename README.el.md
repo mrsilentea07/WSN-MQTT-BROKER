@@ -5,6 +5,8 @@ Live migration κατάστασης MQTT-SN broker ανάμεσα σε Fog Nodes
 default) είτε ως emulated Zolertia Z1 (MSPSim, #D26): όλα τα πειράματα έγιναν και με τις δύο. Πηγή αλήθειας: [`docs/SPEC.md`](docs/SPEC.md).
 Αποφάσεις: [`docs/DECISIONS.md`](docs/DECISIONS.md). Τεχνική αναφορά: [`docs/report/report.pdf`](docs/report/report.pdf). Οδηγίες για LLM: [`CLAUDE.md`](CLAUDE.md).
 
+*Project υπό την επίβλεψη του Εμμανουήλ Τσαρδούλια (ΑΠΘ, Τμήμα Ηλεκτρολόγων Μηχανικών και Μηχανικών Υπολογιστών).*
+
 ## Τι σηκώνεται
 
 | Container | IPv6 | Τι τρέχει |
