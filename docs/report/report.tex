@@ -36,6 +36,8 @@
 \author{Ιωάννης Μπούρας}
 \date{Δεκέμβριος 2026}
 
+\setlength{\emergencystretch}{3em}
+
 \begin{document}
 \maketitle
 
@@ -51,7 +53,8 @@ Fog κοντά στο δίκτυο, για χαμηλή καθυστέρηση. 
 Docker, σε 10, 25 και 50 αισθητήρες. Με live migration το PDR ήταν 100\% σε όλα τα runs στους Z1
 (99.98\% κατά μέσο όρο στα Cooja motes), το κενό στον παραλήπτη ίσο με ένα διάστημα δημοσίευσης και ο
 χρόνος πλήρους παγώματος 1--14\,ms ακόμα και με 525 clients στην κατάσταση. Η βασική λύση με reconnect έχασε
-έως 1.1\% των μηνυμάτων (Z1) και σε μία επανάληψη με 50 κόμβους κατέρρευσε σε καταιγίδα επανασυνδέσεων.
+κατά μέσο όρο 1.1\% των μηνυμάτων με 50 Z1 (1.6\% στο χειρότερο run) και σε μία επανάληψη με 50 Cooja motes
+κατέρρευσε σε καταιγίδα επανασυνδέσεων.
 \end{abstract}
 
 \tableofcontents
@@ -89,8 +92,8 @@ Computing \cite{bonomi} ο broker τρέχει σε ενδιάμεσο κόμβ�
 % =====================================================================
 \section{Υπόβαθρο}
 
-\paragraph{MQTT-SN.} Τα μηνύματα που χρησιμοποιούμε είναι CONNECT/CONNACK, REGISTER/REGACK, PUBLISH/PUBACK
-(QoS~0 και~1), PINGREQ/PINGRESP, DISCONNECT και GWINFO/ADVERTISE. Τα Topic IDs είναι μέρος της session κάθε client,
+\paragraph{MQTT-SN.} Τα μηνύματα που χρησιμοποιούμε είναι CONNECT/\allowbreak CONNACK, REGISTER/\allowbreak REGACK, PUBLISH/\allowbreak PUBACK
+(QoS~0 και~1), PINGREQ/\allowbreak PINGRESP, DISCONNECT και GWINFO/\allowbreak ADVERTISE. Τα Topic IDs είναι μέρος της session κάθε client,
 γι' αυτό η κατάσταση του broker είναι ουσιαστικά ανά client. Η ανακάλυψη gateway με SEARCHGW/ADVERTISE βασίζεται
 σε broadcast, που δεν περνά τον border router του RPL δικτύου.
 
@@ -140,13 +143,15 @@ clients.
 
 Όλο το σύστημα σηκώνεται με ένα \code{docker compose up} (Σχήμα~\ref{fig:arch}). Τα containers είναι:
 \begin{itemize}
-  \item \textbf{cooja}: η προσομοίωση, το \code{tunslip6} και δρομολόγηση \code{fd00::/64} \ensuremath{\leftrightarrow} \code{fd01::/64} (\#D1, \#D2).
+  \item \textbf{cooja}: η προσομοίωση, το \code{tunslip6} και δρομολόγηση \code{fd00::/64} \ensuremath{\leftrightarrow} \code{fd01::/64}.
   \item \textbf{fog-a, fog-b} (προαιρετικά \textbf{fog-c}): broker MQTT-SN (UDP 1884), κανάλι migration (TCP 7000)
         και agent με \code{/metrics}, \code{/migrate}, \code{/redirect} (HTTP 8000). Όριο CPU 1 core.
   \item \textbf{controller}: διαβάζει τα metrics κάθε 1\,s και αποφασίζει.
-  \item \textbf{subscriber}: ο τελικός καταναλωτής· κάθε PUBLISH προωθείται εκεί ως JSON πάνω σε UDP (\#D7),
+  \item \textbf{subscriber}: ο τελικός καταναλωτής· κάθε PUBLISH προωθείται εκεί ως JSON πάνω σε UDP,
         και από εδώ μετράμε PDR και κενά.
 \end{itemize}
+
+Οι θύρες 7000 (migration) και 8000 (HTTP agent) είναι επιλογές της υλοποίησης και όχι τυπικές θύρες των πρωτοκόλλων.
 
 Οι αισθητήρες ξεκινούν όλοι στο \code{fog-a}. Κάθε αισθητήρας δημοσιεύει κάθε 10\,s ένα payload 12 bytes
 (node id, αύξων αριθμός, χρονοσφραγίδα, τιμή) σε topic \code{wsn/<id>/data}, με QoS~1 εκτός αν σημειώνεται.
@@ -194,11 +199,11 @@ clients.
   \node[font=\scriptsize,text=gray!70!black] at (\R/2,-7.95){… έως 15\,s ησυχία ή $T_{fwd}=2\times$keep-alive …};
   \msgR{-8.4}{RELEASE}{}
 \end{tikzpicture}
-\caption{Ροή μηνυμάτων του live migration (SPEC §5). Ως \emph{downtime} μετράμε το διάστημα FREEZE \ensuremath{\to} ACTIVATE\_ACK.}
+\caption{Ροή μηνυμάτων του live migration. Ως \emph{downtime} μετράμε το διάστημα FREEZE \ensuremath{\to} ACTIVATE\_ACK.}
 \label{fig:seq}
 \end{figure}
 
-Βασικές επιλογές (\#D17, \#D19):
+Βασικές επιλογές:
 \begin{itemize}
   \item \textbf{Pre-copy με DELTA ανά client:} κάθε op αντικαθιστά ολόκληρη τη session ενός client που άλλαξε.
         Είναι απλούστερο από diff πεδίων και, αφού μια session είναι μερικές εκατοντάδες bytes, φθηνό.
@@ -215,9 +220,9 @@ clients.
 
 \subsection{Ανακατεύθυνση των αισθητήρων}
 Το MQTT-SN δεν ορίζει μηχανισμό ανακατεύθυνσης. Χρησιμοποιούμε το GWINFO με μια επέκταση: ο νέος broker στέλνει
-\emph{unicast} GWINFO με πεδίο GwAdd 16 bytes, τη δική του IPv6 διεύθυνση (\#D3). Για να μην πλημμυρίσει το WSN,
+\emph{unicast} GWINFO με πεδίο GwAdd 16 bytes, τη δική του IPv6 διεύθυνση. Για να μην πλημμυρίσει το WSN,
 τα GWINFO απέχουν 50\,ms μεταξύ διαφορετικών clients και επαναλαμβάνονται κάθε 2\,s, έως 5 φορές, μέχρι να
-φτάσει το πρώτο μήνυμα του client στον νέο broker (\#D11).
+φτάσει το πρώτο μήνυμα του client στον νέο broker.
 
 Ο αισθητήρας δέχεται GWINFO μόνο από γνωστό broker (λίστα \code{KNOWN\_BROKERS}). Στη λειτουργία migration απλώς
 αλλάζει διεύθυνση broker και ξαναστέλνει στον νέο ό,τι PUBLISH QoS~1 εκκρεμεί, με DUP=1· \textbf{δεν} στέλνει
@@ -226,7 +231,7 @@ CONNECT ούτε REGISTER. Ανεξάρτητα από αυτό, ο client έχ�
 
 \subsection{Controller}\label{sec:controller}
 Ο controller δειγματοληπτεί το \code{/metrics} κάθε κόμβου κάθε 1\,s. Μετρική φόρτου είναι η χρήση CPU του
-container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι κανόνες (\#D23):
+container (cgroup v2) ως ποσοστό του ορίου του. Οι κανόνες:
 \begin{itemize}
   \item \textbf{Υπερφόρτωση:} φόρτος $> \mathrm{HIGH}=70\%$ για 3 συνεχόμενα δείγματα \emph{ή} μέσος όρος των τελευταίων
         10 δειγμάτων $>$ HIGH. Ο δεύτερος κανόνας χρειάζεται επειδή οι αισθητήρες στέλνουν σε ριπές και το δείγμα του 1\,s
@@ -241,7 +246,7 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
 \begin{description}[font=\bfseries]
   \item[B0 (static):] ο controller μόνο καταγράφει· οι αισθητήρες μένουν στον υπερφορτωμένο broker.
   \item[B1 (reconnect):] ο controller στέλνει \code{/redirect}· ο broker στέλνει GWINFO χωρίς μεταφορά κατάστασης και
-        ο αισθητήρας κάνει πλήρες CONNECT + REGISTER στον νέο broker, μετά από τυχαία αναμονή 0--5\,s (\#D22, \#D25).
+        ο αισθητήρας κάνει πλήρες CONNECT + REGISTER στον νέο broker, μετά από τυχαία αναμονή 0--5\,s.
         Το εκκρεμές PUBLISH χάνεται.
   \item[P (live migration):] το σύστημα που προτείνουμε.
 \end{description}
@@ -262,22 +267,22 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
         στο container του fog κόμβου) ή δημιουργεί ψευδο-clients για να μεγαλώσει η κατάσταση (\code{stateload.py}).
         Λεπτομέρειες στην Ενότητα~\ref{sec:method}.
   \item \textbf{Πειράματα}: κάθε run περιγράφεται από ένα αρχείο σεναρίου· ο runner σηκώνει το stack, περιμένει να
-        συνδεθούν όλοι οι αισθητήρες, εφαρμόζει τις φάσεις φόρτου, μαζεύει τα logs και κατεβάζει το stack (\#D18).
+        συνδεθούν όλοι οι αισθητήρες, εφαρμόζει τις φάσεις φόρτου, μαζεύει τα logs και κατεβάζει το stack.
   \item \textbf{Tests}: 294 tests (pytest) για codec, broker, migration, controller και parser.
 \end{itemize}
 
 \subsection{Προβλήματα που λύθηκαν}
 Κατά την υλοποίηση βρέθηκαν προβλήματα που θα αλλοίωναν τις μετρήσεις αν δεν είχαν λυθεί:
 \begin{itemize}
-  \item \textbf{Πακέτα που χάνονταν στον border router} (\#D12). Δύο πακέτα που έφταναν κολλητά μέσω SLIP συγκρούονταν
+  \item \textbf{Πακέτα που χάνονταν στον border router}. Δύο πακέτα που έφταναν κολλητά μέσω SLIP συγκρούονταν
         στον buffer του border router: το ένα χανόταν, το άλλο παραδιδόταν δύο φορές. Λύση: pacing στο \code{tun0}
         (το πολύ 1 πακέτο ανά 20\,ms προς το WSN, με \code{tc netem}). Κόστος: μέσο RTT 115 \ensuremath{\to} 135\,ms σε 5 κόμβους.
-  \item \textbf{Crash της Cooja με 50 κόμβους} (\#D16). Στο Contiki-NG ο σειριακός buffer του mote ήταν 2\,KB, ενώ η Java
+  \item \textbf{Crash της Cooja με 50 κόμβους}. Στο Contiki-NG ο σειριακός buffer του mote ήταν 2\,KB, ενώ η Java
         πλευρά της Cooja γράφει έως 16\,KB. Με πολλή κίνηση γραφόταν έξω από τον πίνακα (SIGSEGV). Λύση: τοπικό
         αντίγραφο του \code{rs232.c} μόνο για τον border router με buffer 16\,KB.
-  \item \textbf{ACK timeout στον Z1} (\#D26). Ο Z1 περιμένει ACK μόλις 0.4\,ms, ενώ ο border router (Cooja mote)
+  \item \textbf{ACK timeout στον Z1}. Ο Z1 περιμένει ACK μόλις 0.4\,ms, ενώ ο border router (Cooja mote)
         απαντά πιο αργά, οπότε κανένας Z1 δεν έμπαινε στο δέντρο RPL. Λύση: αναμονή ACK 2\,ms μόνο για z1.
-  \item \textbf{Υπερφορτωμένος broker που φαινόταν νεκρός} (\#D24). Το τεχνητό κόστος ανά μήνυμα (\code{PROC\_COST\_MS},
+  \item \textbf{Υπερφορτωμένος broker που φαινόταν νεκρός}. Το τεχνητό κόστος ανά μήνυμα (\code{PROC\_COST\_MS},
         χρησιμοποιήθηκε μόνο στην ανάπτυξη και στη δοκιμή ping-pong) μπλόκαρε το event loop και το \code{/metrics} δεν
         απαντούσε. Λύση: το κόστος τρέχει σε thread.
 \end{itemize}
@@ -314,7 +319,7 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
 \label{fig:phases}
 \end{figure}
 
-\paragraph{Πώς προκαλείται ο φόρτος (\#D15).} Με 10--50 αισθητήρες που στέλνουν ένα μήνυμα κάθε 10\,s (το πολύ
+\paragraph{Πώς προκαλείται ο φόρτος.} Με 10--50 αισθητήρες που στέλνουν ένα μήνυμα κάθε 10\,s (το πολύ
 5 μηνύματα/s), ο broker είναι πρακτικά αδρανής: η CPU του \code{fog-a} μένει κάτω από 1\%. Χωρίς τεχνητό φόρτο
 ο controller δεν θα είχε ποτέ λόγο να αποφασίσει μετακίνηση. Ο φόρτος μπαίνει έτσι:
 \begin{itemize}
@@ -332,8 +337,7 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
   \item \textbf{Τι γίνεται μετά:} το stress συνεχίζει στο \code{fog-a} ως το τέλος του P1. Ο \code{fog-a} μένει πάνω από HIGH,
         αλλά δεν έχει πια clients, οπότε ο controller γράφει \code{no\_clients} και δεν ξαναμετακινεί τίποτα (δεν υπάρχει
         ping-pong). Στους πίνακες το \code{fog-b} δεν φορτώνεται ποτέ.
-  \item \textbf{Γιατί stress και όχι κίνηση:} δοκιμάσαμε και φόρτο από κίνηση (open-loop clients με 90 μηνύματα/s,
-        \#D15). Αυτοί οι clients όμως δεν ακολουθούν το GWINFO: μια μετακίνηση όλων των clients θα τους μετέφερε στην
+  \item \textbf{Γιατί stress και όχι κίνηση:} δοκιμάσαμε και φόρτο από κίνηση (open-loop clients με 90 μηνύματα/s). Αυτοί οι clients όμως δεν ακολουθούν το GWINFO: μια μετακίνηση όλων των clients θα τους μετέφερε στην
         κατάσταση, αλλά θα συνέχιζαν να στέλνουν στο \code{fog-a}. Το stress είναι σταθερό και ίδιο σε κάθε επανάληψη, και
         είναι ανεξάρτητο από τους αισθητήρες, οπότε τα συστήματα συγκρίνονται κάτω από ακριβώς τον ίδιο φόρτο.
 \end{itemize}
@@ -352,7 +356,7 @@ container (cgroup v2) ως ποσοστό του ορίου του (\#D14). Οι
         Ένα script (\code{experiments/state\_sweep.sh}) ζητά με \code{POST /migrate} μία μετακίνηση για κάθε K,
         εναλλάξ \code{fog-a}\ensuremath{\leftrightarrow}\code{fog-b}. Οι 25 αισθητήρες μετακινούνται κάθε φορά μαζί, άρα η
         κατάσταση έχει K + 25 clients.
-  \item \textbf{Το κόστος ανά μήνυμα} (\code{PROC\_COST\_MS}, \#D13). Ο broker μπορεί να προσθέτει τεχνητό χρόνο CPU σε
+  \item \textbf{Το κόστος ανά μήνυμα} (\code{PROC\_COST\_MS}). Ο broker μπορεί να προσθέτει τεχνητό χρόνο CPU σε
         κάθε μήνυμα, ώστε ο φόρτος να οφείλεται στους ίδιους τους clients. Χρησιμοποιήθηκε μόνο στην ανάπτυξη και στη δοκιμή
         ping-pong (150\,ms ανά μήνυμα, \S\ref{sec:special}). Σε όλους τους πίνακες είναι 0.
 \end{itemize}
@@ -372,7 +376,7 @@ Sweep 2 & 0 / 10 / 100 / 500 ψευδο-clients & 25 αισθητήρες & 3 (1
 Όλα τα πειράματα έγιναν δύο φορές: με Cooja motes και με Z1, με τα ίδια σενάρια και τον ίδιο κώδικα.
 Κάθε σημείο είναι μέσος όρος 3 επαναλήψεων με διάστημα εμπιστοσύνης 95\% (κατανομή t).
 
-\paragraph{Μετρικές} (από τα logs, \#D20):
+\paragraph{Μετρικές} (από τα logs):
 \begin{itemize}
   \item \textbf{PDR}: μοναδικά (κόμβος, αύξων αριθμός) στον subscriber προς PUBLISH που έστειλαν οι αισθητήρες.
   \item \textbf{Κενό στον subscriber}: ανά αισθητήρα, ο χρόνος από την τελευταία παραλαβή πριν από τη μετακίνηση
@@ -478,20 +482,27 @@ Clients & Pre-copy (ms) & Downtime (ms) & Handover (ms) & Snapshot (KB) \\
 \end{table}
 
 Το μέγεθος του snapshot αυξάνεται γραμμικά (\ensuremath{\approx} 220 bytes ανά client) και το ίδιο, περίπου, οι χρόνοι. Ακόμα και με
-525 clients το downtime είναι 13\,ms, τάξεις μεγέθους κάτω από το publish interval. Το downtime εδώ είναι
-συγκρίσιμο με το pre-copy, επειδή οι ψευδο-clients στέλνουν PINGREQ συνεχώς και το τελικό DELTA περιέχει σχεδόν
-όλους τους· σε μια κατάσταση που αλλάζει λιγότερο, το τελικό DELTA θα ήταν μικρότερο.
+525 clients το downtime είναι 13\,ms, τάξεις μεγέθους κάτω από το publish interval. Το downtime μεγαλώνει
+παρόλο που το τελικό DELTA είναι σχεδόν πάντα άδειο (0 ops σε 11 από τα 12 migrations, 1 op στο άλλο). Από τον κώδικα, η
+πιθανή αιτία είναι ότι, όσο οι clients είναι παγωμένοι, η πηγή εξάγει και συγκρίνει ξανά ολόκληρη την κατάσταση και ο
+προορισμός την αντιγράφει και την ενσωματώνει στη δική του· η δουλειά αυτή είναι ανάλογη του πλήθους των clients και
+όχι των αλλαγών. Τα επιμέρους βήματα δεν χρονομετρήθηκαν χωριστά.
 
 \subsection{Ειδικές περιπτώσεις}\label{sec:special}
-Εκτός από τους πίνακες, ελέγξαμε με μεμονωμένα runs:
+Εκτός από τους πίνακες, ελέγξαμε με μεμονωμένα runs (σε Cooja motes εκτός από το QoS~0):
 \begin{itemize}
-  \item \textbf{Ping-pong} (\#D23): με φόρτο που προκαλούν οι ίδιοι οι clients, χωρίς έλεγχο κέρδους έγιναν 11 migrations
+  \item \textbf{Ping-pong}: 25 αισθητήρες, με φόρτο που προκαλούν οι ίδιοι οι clients και χαμηλότερα κατώφλια
+        (HIGH = 30\%, LOW = 15\%), ώστε ο φόρτος αυτός να μετρά ως υπερφόρτωση. Χωρίς έλεγχο κέρδους έγιναν 11 migrations
         σε 5 λεπτά (οι clients πηγαινοέρχονταν)· με έλεγχο κέρδους καμία, με PDR 100\% και στις δύο περιπτώσεις.
   \item \textbf{Τρίτος κόμβος}: με \code{fog-b} φορτωμένο στο 30\% και \code{fog-c} ελεύθερο, ο controller διάλεξε σωστά
         το \code{fog-c}.
-  \item \textbf{Αποτυχίες κατά το migration}: ο προορισμός «πεθαίνει» πριν από το ACTIVATE\_ACK (αναμένεται rollback, οι
-        clients μένουν στην πηγή) ή κατά το FORWARD (χωρίς rollback· οι αισθητήρες καταλήγουν με failover σε ζωντανό
-        broker). \textcolor{red}{[TODO: αριθμοί από τα runs της 30/11]}
+  \item \textbf{Αποτυχία πριν από το ACTIVATE\_ACK}: 10 αισθητήρες, τεχνητή καθυστέρηση 500\,ms στο \code{fog-b} και
+        τερματισμός του (\code{docker kill}) 1\,s μετά την εντολή. Η πηγή ακύρωσε το migration με timeout 4\,s μετά την
+        έναρξη και οι clients έμειναν στο \code{fog-a}: PDR 100\%, κανένα failover.
+  \item \textbf{Αποτυχία κατά το FORWARD}: ίδια διάταξη, αλλά το \code{fog-b} σταματά να απαντά (απώλεια 100\% στην έξοδό
+        του) 6\,s μετά την εντολή, αφού έχει ενεργοποιηθεί. Εδώ δεν υπάρχει rollback: και οι 10 αισθητήρες επέστρεψαν με
+        failover στο \code{fog-a}, με 2 failovers ο καθένας, επειδή δοκίμασαν πρώτα το \code{fog-c}, που δεν έτρεχε.
+        Χάθηκαν 10 από τα 149 μηνύματα (PDR 93.3\%) και το μέγιστο κενό ήταν 26\,s.
   \item \textbf{QoS~0}: migration με 10 Z1 και QoS~0, PDR 100\%, downtime 0\,ms, κανένα διπλότυπο.
 \end{itemize}
 
@@ -558,6 +569,7 @@ downtime λίγων ms, και ότι οι αισθητήρες μπορούν �
 
 Μελλοντικά:
 \begin{itemize}
+  \item μικρότερο downtime με πολλούς clients, επεξεργαζόμενοι στο πάγωμα μόνο όσους άλλαξαν·
   \item μερικό migration (μόνο όσοι clients χρειάζεται για να πέσει ο φόρτος κάτω από το HIGH)·
   \item subscriptions και QoS~2 στην κατάσταση·
   \item αυθεντικοποίηση του GWINFO·
@@ -569,11 +581,6 @@ downtime λίγων ms, και ότι οι αισθητήρες μπορούν �
 \begin{thebibliography}{9}
 \bibitem{mqttsn} A. Stanford-Clark, H. L. Truong, \emph{MQTT For Sensor Networks (MQTT-SN) Protocol Specification}, v1.2, IBM, 2013.
 \bibitem{bonomi} F. Bonomi, R. Milito, J. Zhu, S. Addepalli, «Fog Computing and Its Role in the Internet of Things», \emph{MCC Workshop, ACM SIGCOMM}, 2012.
-\bibitem{contiki} G. Oikonomou, S. Duquennoy, A. Elsts, J. Eriksson, Y. Tanaka, N. Tsiftes, «The Contiki-NG open source operating system for next generation IoT devices», \emph{SoftwareX}, vol. 18, 2022.
-\bibitem{cooja} F. Österlind, A. Dunkels, J. Eriksson, N. Finne, T. Voigt, «Cross-Level Sensor Network Simulation with COOJA», \emph{IEEE LCN}, 2006.
-\bibitem{mspsim} J. Eriksson, F. Österlind, N. Finne, et al., «COOJA/MSPSim: Interoperability Testing for Wireless Sensor Networks», \emph{SIMUTools}, 2009.
-\bibitem{rfc6550} T. Winter et al., \emph{RPL: IPv6 Routing Protocol for Low-Power and Lossy Networks}, RFC 6550, IETF, 2012.
-\bibitem{rfc6282} J. Hui, P. Thubert, \emph{Compression Format for IPv6 Datagrams over IEEE 802.15.4-Based Networks}, RFC 6282, IETF, 2011.
 \bibitem{clark} C. Clark, K. Fraser, S. Hand, et al., «Live Migration of Virtual Machines», \emph{USENIX NSDI}, 2005.
 \end{thebibliography}
 
