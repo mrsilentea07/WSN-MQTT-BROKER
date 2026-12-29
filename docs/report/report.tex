@@ -86,9 +86,6 @@ Computing \cite{bonomi} ο broker τρέχει σε ενδιάμεσο κόμβ�
         δύο πλατφόρμες αισθητήρων.
 \end{itemize}
 
-Ο κώδικας, οι προδιαγραφές (\code{docs/SPEC.md}) και το αρχείο αποφάσεων (\code{docs/DECISIONS.md},
-αναφορές της μορφής \#D$n$ στο κείμενο) βρίσκονται στο αποθετήριο \code{WSN-MQTT-BROKER}.
-
 % =====================================================================
 \section{Υπόβαθρο}
 
@@ -97,10 +94,9 @@ Computing \cite{bonomi} ο broker τρέχει σε ενδιάμεσο κόμβ�
 γι' αυτό η κατάσταση του broker είναι ουσιαστικά ανά client. Η ανακάλυψη gateway με SEARCHGW/ADVERTISE βασίζεται
 σε broadcast, που δεν περνά τον border router του RPL δικτύου.
 
-\paragraph{Contiki-NG και Cooja.} Οι αισθητήρες τρέχουν Contiki-NG \cite{contiki} με IPv6/6LoWPAN
-\cite{rfc6282} και δρομολόγηση RPL \cite{rfc6550}. Η Cooja \cite{cooja} προσομοιώνει το ασύρματο μέσο· οι κόμβοι
-είναι είτε \emph{Cooja motes} (ο κώδικας τρέχει native) είτε εξομοιωμένοι \emph{Zolertia Z1} (MSP430 + CC2420
-μέσω MSPSim \cite{mspsim}, ακρίβεια κύκλου ρολογιού). Ένας border router συνδέεται μέσω SLIP με το
+\paragraph{Contiki-NG και Cooja.} Οι αισθητήρες τρέχουν Contiki-NG με IPv6/6LoWPAN
+και δρομολόγηση RPL. Η Cooja προσομοιώνει το ασύρματο μέσο· οι κόμβοι
+είναι είτε \emph{Cooja motes} (ο κώδικας τρέχει native) είτε εξομοιωμένοι \emph{Zolertia Z1}. Ένας border router συνδέεται μέσω SLIP με το
 \code{tunslip6} και δίνει IPv6 σύνδεση με τον έξω κόσμο.
 
 \paragraph{Live migration.} Η ιδέα προέρχεται από τη μεταφορά εικονικών μηχανών \cite{clark}: η κατάσταση
